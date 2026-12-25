@@ -1,0 +1,198 @@
+-- A run cannot leave a closed set of states except at `top`: from a machine that meets a
+-- state of the set, after any number of instructions the machine still meets one, or it has
+-- been at `top` in a state that the set calls good.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, cond, eqb, false, inl, inr, length, not, refl, true, ℕ, ⊤,
+    ◌%◌, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_or
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.cpu.specs.Step use Bus, run, step
+from Rattle.cpu.types use Cpu
+from Rattle.dragster.types use
+    lift-Cell as Cell, Kept, Byte, Lost, lift-State as State, lift-Next as Next, Stuck, One, Two
+from Rattle.dragster.specs.Atari use Atari
+from Rattle.dragster.specs.Bound use machine, ran
+from Rattle.dragster.specs.Abstract use
+    Agrees, Closed, Covered, Fits, Holds, Into, Keeps, Near, Under, a_step, byte_under, cared, cell_under, flag_under
+from Rattle.dragster.crate.proofs.Bound use Fine, later, later-fine
+from Rattle.dragster.crate.proofs.Sound use Meets, Steps, step-sound
+
+-- ---- A state under another
+
+byte-under : (t u : Option ℕ) (v : ℕ) → byte_under t u ≡ true → Fits t v → Fits u v
+byte-under None None v under fit = tt
+byte-under (Some w) None v under fit = tt
+byte-under None (Some k) v under fit = absurd (grind_qf only under)
+byte-under (Some w) (Some k) v under fit = grind_qf only (under, fit)
+
+flag-same : (w k : Bool) → cond w k (not k) ≡ true → w ≡ k
+flag-same true true same = refl
+flag-same false false same = refl
+flag-same true false same = absurd (grind_qf only same)
+flag-same false true same = absurd (grind_qf only same)
+
+flag-under : (t u : Option Bool) (v : Bool) → flag_under t u ≡ true → Fits t v → Fits u v
+flag-under None None v under fit = tt
+flag-under (Some w) None v under fit = tt
+flag-under None (Some k) v under fit = absurd (grind_qf only under)
+flag-under (Some w) (Some k) v under fit = fit ∙ flag-same w k under
+
+cell-under : (t u : Cell) (before now : ℕ) → cell_under t u ≡ true → Agrees t before now → Agrees u before now
+cell-under Kept Kept before now under agrees = agrees
+cell-under Kept (Byte v) before now under agrees = absurd (grind_qf only under)
+cell-under Kept Lost before now under agrees = tt
+cell-under (Byte w) Kept before now under agrees = absurd (grind_qf only under)
+cell-under (Byte w) (Byte v) before now under agrees = grind_qf only (under, agrees)
+cell-under (Byte w) Lost before now under agrees = tt
+cell-under Lost Kept before now under agrees = absurd (grind_qf only under)
+cell-under Lost (Byte v) before now under agrees = absurd (grind_qf only under)
+cell-under Lost Lost before now under agrees = tt
+
+pub under-meets : (before : ℕ → ℕ) (t u : State) (c : Cpu) (b : Atari) → Under t u → Meets before t c b
+  → Meets before u c b
+under-meets before t u c b un m =
+  let h = m.0 in
+  let keeps = m.1 in
+  ( ( h.0 ∙ sym un.0, byte-under t.a u.a c.a un.1 h.1, byte-under t.x u.x c.x un.2 h.2, byte-under t.y u.y c.y un.3 h.3
+    , byte-under t.s u.s c.s un.4 h.4, flag-under t.carry u.carry c.carry un.5 h.5
+    , flag-under t.zero u.zero c.zero un.6 h.6, flag-under t.decimal u.decimal c.decimal un.7 h.7
+    , flag-under t.overflow u.overflow c.overflow un.8 h.8, flag-under t.negative u.negative c.negative un.9 h.9
+    , h.10, h.11, h.12, h.13 )
+  , ( un.10
+    , λ j lt. cell-under (get_or t.ram j Lost) (get_or u.ram j Lost) (before j) (b.ram j) (un.11 j lt) (keeps.1 j lt) ) )
+
+-- The same of the processor and of the bytes that the game's code goes by.
+pub near-meets : (before : ℕ → ℕ) (t u : State) (c : Cpu) (b : Atari) → Near t u → Meets before t c b
+  → Holds u c × ((j : ℕ) → j < 128 → cared j ≡ true → Agrees (get_or u.ram j Lost) (before j) (b.ram j))
+near-meets before t u c b un m =
+  let h = m.0 in
+  let keeps = m.1 in
+  ( ( h.0 ∙ sym un.0, byte-under t.a u.a c.a un.1 h.1, byte-under t.x u.x c.x un.2 h.2, byte-under t.y u.y c.y un.3 h.3
+    , byte-under t.s u.s c.s un.4 h.4, flag-under t.carry u.carry c.carry un.5 h.5
+    , flag-under t.zero u.zero c.zero un.6 h.6, flag-under t.decimal u.decimal c.decimal un.7 h.7
+    , flag-under t.overflow u.overflow c.overflow un.8 h.8, flag-under t.negative u.negative c.negative un.9 h.9
+    , h.10, h.11, h.12, h.13 )
+  , λ j lt care.
+      cell-under (get_or t.ram j Lost) (get_or u.ram j Lost) (before j) (b.ram j) (un.11 j lt care) (keeps.1 j lt) )
+
+-- ---- One step inside the set
+
+-- The machine meets a state of the set that is at `top` or not at `avoid`.
+abbrev Placed : (ℕ → ℕ) → List State → ℕ → ℕ → Cpu → Atari → Type 0
+Placed before seen top avoid c b =
+  (k : ℕ) × (s : State) × (get_elem? seen k ≡ Some s) × ((s.pc ≡ top) ⊎ (s.pc ≢ avoid)) × Meets before s c b
+
+into : (before : ℕ → ℕ) (seen : List State) (top avoid : ℕ) (t : State) (c : Cpu) (b : Atari)
+  → Into seen top avoid t → Meets before t c b → Placed before seen top avoid c b
+into before seen top avoid t c b i m =
+  let member = i.1 in
+  let un = member.3 in
+  ( member.0, member.1, member.2
+  , elim i.0 [ inl at ↦ inl (un.0 ∙ at) | inr away ↦ inr (λ at. away (sym un.0 ∙ at)) ]
+  , under-meets before t member.1 c b un m )
+
+advance : (before : ℕ → ℕ) (seen : List State) (top avoid : ℕ) (next : Next) (r : Cpu × Atari × Option ℕ)
+  → Covered seen top avoid next → Steps before next r → Fine r.2 × Placed before seen top avoid r.0 r.1
+advance before seen top avoid Stuck r covered steps = absurd covered
+advance before seen top avoid (One t) r covered steps = (steps.1, into before seen top avoid t r.0 r.1 covered steps.0)
+advance before seen top avoid (Two t u) r covered steps =
+  ( steps.1
+  , elim steps.0 [
+      inl m ↦ into before seen top avoid t r.0 r.1 covered.0 m
+    | inr m ↦ into before seen top avoid u r.0 r.1 covered.1 m
+    ] )
+
+-- ---- Any number of steps
+
+unroll : (B : Type 0) (bus : Bus B) (n : ℕ) (c : Cpu) (b : B) (went : Fine (step B bus c b).2)
+  → run B bus (suc n) c b ≡ later (run B bus n (step B bus c b).0 (step B bus c b).1) went.0
+unroll B bus n c b went =
+  ap (λ o. elim o [
+      None ↦ step B bus c b
+    | Some cycles ↦ later (run B bus n (step B bus c b).0 (step B bus c b).1) cycles
+    ]) went.1
+
+-- Still in the set, away from `top` and from `avoid`.
+abbrev In : (ℕ → ℕ) → List State → ℕ → ℕ → Cpu × Atari × Option ℕ → Type 0
+In before seen top avoid r =
+  (k : ℕ) × (s : State) × (get_elem? seen k ≡ Some s) × (s.pc ≢ top) × (s.pc ≢ avoid) × Meets before s r.0 r.1
+  × Fine r.2
+
+-- At `top`, in a good state.
+abbrev At : (ℕ → ℕ) → ℕ → (State → Type 0) → Cpu × Atari × Option ℕ → Type 0
+At before top Good r = (t : State) × Good t × (t.pc ≡ top) × Meets before t r.0 r.1 × Fine r.2
+
+abbrev Out : (ℕ → ℕ) → ℕ → (State → Type 0) → (ℕ → Cpu × Atari × Option ℕ) → ℕ → Type 0
+Out before top Good f n = (j : ℕ) × (j ≤ n) × At before top Good (f j)
+
+in-later : (before : ℕ → ℕ) (seen : List State) (top avoid : ℕ) (rest : Cpu × Atari × Option ℕ) (cycles : ℕ)
+  → In before seen top avoid rest → In before seen top avoid (later rest cycles)
+in-later before seen top avoid rest cycles i = (i.0, i.1, i.2, i.3, i.4, i.5, later-fine rest cycles i.6)
+
+at-later : (before : ℕ → ℕ) (top : ℕ) (Good : State → Type 0) (rest : Cpu × Atari × Option ℕ) (cycles : ℕ)
+  → At before top Good rest → At before top Good (later rest cycles)
+at-later before top Good rest cycles a = (a.0, a.1, a.2, a.3, later-fine rest cycles a.4)
+
+walk-in : (rom : List ℕ) (world before : ℕ → ℕ) (seen : List State) (top avoid : ℕ) (Good : State → Type 0)
+  → Closed rom seen top avoid Good → (n : ℕ) (c : Cpu) (b : Atari) → Placed before seen top avoid c b
+  → In before seen top avoid (ran rom world n c b) ⊎ Out before top Good (λ j. ran rom world j c b) n
+walk-in rom world before seen top avoid Good closed zero c b placed =
+  let s = placed.1 in
+  let cases : (s.pc ≡ top) ⊎ ((s.pc < top) ⊎ (top < s.pc)) = omega in
+  elim cases [
+    inl at ↦ inr (0, omega, (s, (closed placed.0 s placed.2).0 at, at, placed.4, (0, refl)))
+  | inr apart ↦
+      let away : s.pc ≢ top = λ at. absurd (omega only (at, apart)) in
+      inl ( placed.0, s, placed.2, away, elim placed.3 [ inl at ↦ absurd (away at) | inr clear ↦ clear ], placed.4
+          , (0, refl) )
+  ]
+walk-in rom world before seen top avoid Good closed (suc n) c b placed =
+  let s = placed.1 in
+  let cases : (s.pc ≡ top) ⊎ ((s.pc < top) ⊎ (top < s.pc)) = omega in
+  elim cases [
+    inl at ↦ inr (0, omega, (s, (closed placed.0 s placed.2).0 at, at, placed.4, (0, refl)))
+  | inr apart ↦
+      let away : s.pc ≢ top = λ at. absurd (omega only (at, apart)) in
+      let one = step Atari (machine rom world) c b in
+      let moved = advance before seen top avoid (a_step rom s) one ((closed placed.0 s placed.2).1 away)
+        (step-sound rom world before s c b placed.4.0 placed.4.1) in
+      let whole = λ (m : ℕ). unroll Atari (machine rom world) m c b moved.0 in
+      elim (walk-in rom world before seen top avoid Good closed n one.0 one.1 moved.1) [
+        inl inside ↦
+          inl (subst (λ r. In before seen top avoid r) (sym (whole n))
+            (in-later before seen top avoid (ran rom world n one.0 one.1) moved.0.0 inside))
+      | inr out ↦
+          inr ( suc out.0, omega only out.1
+              , subst (λ r. At before top Good r) (sym (whole out.0))
+                  (at-later before top Good (ran rom world out.0 one.0 one.1) moved.0.0 out.2) )
+      ]
+  ]
+
+-- From a machine that meets a state of the set away from `top`: after n instructions the
+-- processor is inside its spec and away from `top` (and from `avoid`, once it has moved), or
+-- it was at `top` on the way, after at least one instruction, in a state that is good.
+pub walk : (rom : List ℕ) (world before : ℕ → ℕ) (seen : List State) (top avoid : ℕ) (Good : State → Type 0)
+  → Closed rom seen top avoid Good → (c : Cpu) (b : Atari) (k : ℕ) (s : State) → get_elem? seen k ≡ Some s
+  → Meets before s c b → s.pc ≢ top → (n : ℕ)
+  → ((cycles : ℕ) × ((ran rom world n c b).2 ≡ Some cycles) × ((ran rom world n c b).0.pc ≢ top)
+      × ((n ≡ 0) ⊎ ((ran rom world n c b).0.pc ≢ avoid)))
+    ⊎ ((j : ℕ) × (0 < j) × (j ≤ n) × (cycles : ℕ) × ((ran rom world j c b).2 ≡ Some cycles)
+      × ((t : State) × Good t × (t.pc ≡ top) × Meets before t (ran rom world j c b).0 (ran rom world j c b).1))
+walk rom world before seen top avoid Good closed c b k s member m away zero =
+  inl (0, refl, (λ at. away (sym m.0.0 ∙ at)), inl refl)
+walk rom world before seen top avoid Good closed c b k s member m away (suc n) =
+  let one = step Atari (machine rom world) c b in
+  let moved = advance before seen top avoid (a_step rom s) one ((closed k s member).1 away)
+    (step-sound rom world before s c b m.0 m.1) in
+  let whole = λ (i : ℕ). unroll Atari (machine rom world) i c b moved.0 in
+  elim (walk-in rom world before seen top avoid Good closed n one.0 one.1 moved.1) [
+    inl inside ↦
+      let here = subst (λ r. In before seen top avoid r) (sym (whole n))
+        (in-later before seen top avoid (ran rom world n one.0 one.1) moved.0.0 inside) in
+      inl ( here.6.0, here.6.1, (λ at. here.3 (sym here.5.0.0 ∙ at)), inr (λ at. here.4 (sym here.5.0.0 ∙ at)) )
+  | inr out ↦
+      let there = subst (λ r. At before top Good r) (sym (whole out.0))
+        (at-later before top Good (ran rom world out.0 one.0 one.1) moved.0.0 out.2) in
+      inr (suc out.0, omega, omega only out.1, there.4.0, there.4.1, (there.0, there.1, there.2, there.3))
+  ]

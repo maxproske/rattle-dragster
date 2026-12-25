@@ -1,0 +1,94 @@
+//! A run of the cartridge on the proved 6507 of cpu/, from power-on, that ends at the top of
+//! a picture with a car over the line, not disqualified, and its clock at 05 57 78.
+//!
+//! The bus is specs/Tape.antt's: the bytes that the rest of the console returns are a list.
+//! proofs/Tape.antt proves that the processor does the same on it as on specs/Atari.antt's.
+use crate::frame::view;
+use cpu::{step_6507, Bus, Cpu, Pins13};
+use std::marker::Model;
+
+ghost { from native.List use get_or };
+ghost { from Rattle.cpu.specs.Step use pins13, run };
+
+/// The cartridge, the RAM, the answers of the rest of the console, and how many were given.
+#[derive(Drop)]
+pub struct Tape {
+    rom: Vec<u8>,
+    said: Vec<u8>,
+    ram: Vec<u8>,
+    heard: usize,
+    ghost sized: { (length rom ≡ 2048) × (length ram ≡ 128) },
+}
+
+/// Clauses see the RAM as a function, as specs/Atari.antt has it.
+impl Model for Tape {
+    ghost Value = { specs.Deck };
+    ghost Tape = { λ rom said ram heard. record { rom = rom; said = said; ram = λ k. get_or ram k 0; heard = heard } };
+}
+
+impl Bus for Tape {
+    ghost value = { specs.deck_value };
+    ghost after_read = { specs.deck_read };
+    ghost after_write = { specs.deck_write };
+
+    #[total]
+    fn read(&mut self, addr: u16) -> u8 {
+        if addr / 4096 % 2 == 1 {
+            return self.rom[(addr % 2048) as usize];
+        }
+        if addr / 128 % 2 == 1 && addr / 512 % 2 == 0 {
+            return self.ram[(addr % 128) as usize];
+        }
+        let v = if self.heard < self.said.len() { self.said[self.heard] } else { 0 };
+        self.heard = if self.heard == usize::MAX { 0 } else { self.heard + 1 };
+        v
+    }
+
+    #[total]
+    fn write(&mut self, addr: u16, val: u8) {
+        if addr / 4096 % 2 == 0 && addr / 128 % 2 == 1 && addr / 512 % 2 == 0 {
+            self.ram[(addr % 128) as usize] = val;
+        }
+    }
+}
+
+/// That many instructions, unless one is outside the processor's spec.
+#[total]
+fn go(cpu: &mut Cpu, pins: &mut Pins13<Tape>, steps: u32) -> bool
+    ensures {
+        result ≡ true →
+            (cycles : ℕ) × (run specs.Deck (pins13 specs.Deck specs.deck) steps cpu.old pins.old ≡ (cpu.new, pins.new, Some cycles))
+    }
+{
+    let mut i = 0;
+    while i < steps {
+        match step_6507(cpu, pins) {
+            Some(_) => {}
+            None => return false,
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether the run shows 5.57: from the reset vector with these registers and this RAM,
+/// with `said` for the bytes that the rest of the console returns, after `steps`
+/// instructions the processor is at the top of a picture and car `player` has that time.
+#[total]
+pub fn met(rom: Vec<u8>, ram: Vec<u8>, said: Vec<u8>, a: u8, x: u8, y: u8, s: u8, steps: u32, player: u8) -> bool
+    ensures { result ≡ true → specs.Met rom }
+{
+    if rom.len() != 2048 || ram.len() != 128 {
+        return false;
+    }
+    let pc = rom[0x7FC] as u16 + rom[0x7FD] as u16 * 256;
+    let mut cpu =
+        Cpu { a, x, y, s, pc, carry: false, zero: false, irq_off: false, decimal: false, overflow: false, negative: false };
+    let mut pins = Pins13 { bus: Tape { rom, said, ram, heard: 0 } };
+    if !go(&mut cpu, &mut pins, steps) || cpu.pc != 0xF016 {
+        return false;
+    }
+    let game = view(&pins.bus.ram);
+    let car = if player == 0 { game.one } else { game.two };
+    player < 2 && car.out == 0 && car.far >= 0x61 && car.high == 0x05 && car.mid == 0x57 && car.low == 0x78
+}

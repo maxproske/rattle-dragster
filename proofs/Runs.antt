@@ -1,0 +1,79 @@
+-- The mathematics, with no mention of the program: `best n s` is the most that any n inputs
+-- can add from s. It is never beaten, and some inputs attain it.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], false, inl, inr, length, max, refl, true, ℕ, ◌*◌, ◌+◌,
+    ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use length-replicate, replicate
+from std.Path use ap, sym, ◌∙◌
+from Rattle.dragster.specs use FINISH, Fastest, Input, NoneWithin, Reaches, Start, State, Valid, after, best, run, step, turn, worth
+
+-- ---- Never beaten
+
+worth-le : {v w : State → ℕ} → ((t : State) → v t ≤ w t) → (o : Option State) → worth v o ≤ worth w o
+worth-le h None = omega
+worth-le h (Some t) = h t
+
+four : (a b c d k : ℕ) → (k ≡ a) ⊎ ((k ≡ b) ⊎ ((k ≡ c) ⊎ (k ≡ d))) → k ≤ max (max a b) (max c d)
+four a b c d k which = grind
+
+pub after-le : (value : State → ℕ) (s : State) (gas clutch : Bool) → s.speed + after value s gas clutch ≤ turn value s
+after-le value s false false = omega (four (after value s false false) (after value s false true) (after value s true false) (after value s true true) _ (inl refl))
+after-le value s false true = omega (four (after value s false false) (after value s false true) (after value s true false) (after value s true true) _ (inr (inl refl)))
+after-le value s true false = omega (four (after value s false false) (after value s false true) (after value s true false) (after value s true true) _ (inr (inr (inl refl))))
+after-le value s true true = omega (four (after value s false false) (after value s false true) (after value s true false) (after value s true true) _ (inr (inr (inr refl))))
+
+pub run-le : (inputs : List Input) (s : State) → run inputs s ≤ best (length inputs) s
+run-le [] s = omega
+run-le (i ∷ rest) s =
+  omega only (worth-le (run-le rest) (step s i.0 i.1), after-le (best (length rest)) s i.0 i.1)
+
+-- ---- Attained
+
+picks : (a b c d : ℕ) → (max (max a b) (max c d) ≡ a) ⊎ ((max (max a b) (max c d) ≡ b) ⊎ ((max (max a b) (max c d) ≡ c) ⊎ (max (max a b) (max c d) ≡ d)))
+picks a b c d = grind
+
+picked : (value : State → ℕ) (s : State) → (gas : Bool) × (clutch : Bool) × (turn value s ≡ s.speed + after value s gas clutch)
+picked value s =
+  elim (picks (after value s false false) (after value s false true) (after value s true false) (after value s true true)) [
+    inl e ↦ (false, false, ap (λ m. s.speed + m) e)
+  | inr (inl e) ↦ (false, true, ap (λ m. s.speed + m) e)
+  | inr (inr (inl e)) ↦ (true, false, ap (λ m. s.speed + m) e)
+  | inr (inr (inr e)) ↦ (true, true, ap (λ m. s.speed + m) e)
+  ]
+
+from-there : (n : ℕ) → ((t : State) → (inputs : List Input) × (length inputs ≡ n) × (run inputs t ≡ best n t))
+  → (o : Option State) → (inputs : List Input) × (length inputs ≡ n) × (worth (run inputs) o ≡ worth (best n) o)
+from-there n rest None = (replicate n (false, false), length-replicate n (false, false), refl)
+from-there n rest (Some t) = rest t
+
+pub attained : (n : ℕ) (s : State) → (inputs : List Input) × (length inputs ≡ n) × (run inputs s ≡ best n s)
+attained zero s = ([], refl, refl)
+attained (suc n) s =
+  let choice = picked (best n) s in
+  let rest = from-there n (attained n) (step s choice.0 choice.1) in
+  ((choice.0, choice.1) ∷ rest.0, ap suc rest.1, ap (λ m. s.speed + m) rest.2 ∙ sym choice.2)
+
+-- ---- Runs from the table's facts
+
+pub fastest : (n : ℕ) → ((s : State) × Start s × (FINISH ≤ best n s))
+  → ((k : ℕ) (s : State) → k < n → Start s → best k s < FINISH) → Fastest n
+fastest n won before =
+  let run_of = attained n won.0 in
+  ( (won.0, run_of.0, won.1, run_of.1, omega only (run_of.2, won.2))
+  , λ s inputs start short. omega only (run-le inputs s, before (length inputs) s short start) )
+
+pub none_within : (n : ℕ) → ((k : ℕ) (s : State) → k ≤ n → Start s → best k s < FINISH) → NoneWithin n
+none_within n before s inputs start short = omega only (run-le inputs s, before (length inputs) s short start)
+
+-- ---- Bounds, so that the table's numbers fit
+
+pub worth-bound : (value : State → ℕ) (k : ℕ) → ((t : State) → Valid t → value t ≤ k)
+  → (o : Option State) → ((t : State) → o ≡ Some t → Valid t) → worth value o ≤ k
+worth-bound value k h None valid = omega
+worth-bound value k h (Some t) valid = h t (valid t refl)
+
+pub worth-same : (v w : State → ℕ) → ((t : State) → Valid t → v t ≡ w t)
+  → (o : Option State) → ((t : State) → o ≡ Some t → Valid t) → worth v o ≡ worth w o
+worth-same v w h None valid = refl
+worth-same v w h (Some t) valid = h t (valid t refl)

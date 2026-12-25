@@ -1,0 +1,100 @@
+-- The 151 documented opcodes of the NMOS 6502. Every other byte decodes to None, and
+-- `step` then reports that it can't run it. To check against: any opcode matrix, such as
+-- http://www.6502.org/tutorials/6502opcodes.html.
+from RattleGenerated.Prelude use List, None, Option, Some, [], cond, eqb, ℕ, ◌∷◌
+from Rattle.cpu.types use
+    Instr, ReadImm, ReadMem, Store, ModifyMem, ModifyA, OneByte, Branch, Pha, Php, Pla, Plp, Jmp, JmpInd, Jsr, Rts, Rti, Brk,
+    Mode, Zp, ZpX, ZpY, Abs, AbsX, AbsY, IndX, IndY
+from Rattle.cpu.types use
+    Ora, And, Eor, Adc, Sbc, Cmp, Cpx, Cpy, Bit, Lda, Ldx, Ldy, RegA, RegX, RegY, Asl, Lsr, Rol, Ror, Inc, Dec,
+    Clc, Sec, Cli, Sei, Clv, Cld, Sed, Tax, Tay, Txa, Tya, Tsx, Txs, Inx, Iny, Dex, Dey, Nop,
+    Bpl, Bmi, Bvc, Bvs, Bcc, Bcs, Bne, Beq
+
+abbrev pub table : List (ℕ × Instr)
+table =
+  [
+    -- ORA
+    (0x09, ReadImm Ora), (0x05, ReadMem Ora Zp), (0x15, ReadMem Ora ZpX), (0x0D, ReadMem Ora Abs),
+    (0x1D, ReadMem Ora AbsX), (0x19, ReadMem Ora AbsY), (0x01, ReadMem Ora IndX),
+    (0x11, ReadMem Ora IndY),
+    -- AND
+    (0x29, ReadImm And), (0x25, ReadMem And Zp), (0x35, ReadMem And ZpX), (0x2D, ReadMem And Abs),
+    (0x3D, ReadMem And AbsX), (0x39, ReadMem And AbsY), (0x21, ReadMem And IndX),
+    (0x31, ReadMem And IndY),
+    -- EOR
+    (0x49, ReadImm Eor), (0x45, ReadMem Eor Zp), (0x55, ReadMem Eor ZpX), (0x4D, ReadMem Eor Abs),
+    (0x5D, ReadMem Eor AbsX), (0x59, ReadMem Eor AbsY), (0x41, ReadMem Eor IndX),
+    (0x51, ReadMem Eor IndY),
+    -- ADC
+    (0x69, ReadImm Adc), (0x65, ReadMem Adc Zp), (0x75, ReadMem Adc ZpX), (0x6D, ReadMem Adc Abs),
+    (0x7D, ReadMem Adc AbsX), (0x79, ReadMem Adc AbsY), (0x61, ReadMem Adc IndX),
+    (0x71, ReadMem Adc IndY),
+    -- SBC
+    (0xE9, ReadImm Sbc), (0xE5, ReadMem Sbc Zp), (0xF5, ReadMem Sbc ZpX), (0xED, ReadMem Sbc Abs),
+    (0xFD, ReadMem Sbc AbsX), (0xF9, ReadMem Sbc AbsY), (0xE1, ReadMem Sbc IndX),
+    (0xF1, ReadMem Sbc IndY),
+    -- CMP
+    (0xC9, ReadImm Cmp), (0xC5, ReadMem Cmp Zp), (0xD5, ReadMem Cmp ZpX), (0xCD, ReadMem Cmp Abs),
+    (0xDD, ReadMem Cmp AbsX), (0xD9, ReadMem Cmp AbsY), (0xC1, ReadMem Cmp IndX),
+    (0xD1, ReadMem Cmp IndY),
+    -- LDA
+    (0xA9, ReadImm Lda), (0xA5, ReadMem Lda Zp), (0xB5, ReadMem Lda ZpX), (0xAD, ReadMem Lda Abs),
+    (0xBD, ReadMem Lda AbsX), (0xB9, ReadMem Lda AbsY), (0xA1, ReadMem Lda IndX),
+    (0xB1, ReadMem Lda IndY),
+    -- CPX
+    (0xE0, ReadImm Cpx), (0xE4, ReadMem Cpx Zp), (0xEC, ReadMem Cpx Abs),
+    -- CPY
+    (0xC0, ReadImm Cpy), (0xC4, ReadMem Cpy Zp), (0xCC, ReadMem Cpy Abs),
+    -- BIT
+    (0x24, ReadMem Bit Zp), (0x2C, ReadMem Bit Abs),
+    -- LDX
+    (0xA2, ReadImm Ldx), (0xA6, ReadMem Ldx Zp), (0xB6, ReadMem Ldx ZpY), (0xAE, ReadMem Ldx Abs),
+    (0xBE, ReadMem Ldx AbsY),
+    -- LDY
+    (0xA0, ReadImm Ldy), (0xA4, ReadMem Ldy Zp), (0xB4, ReadMem Ldy ZpX), (0xAC, ReadMem Ldy Abs),
+    (0xBC, ReadMem Ldy AbsX),
+    -- STA
+    (0x85, Store RegA Zp), (0x95, Store RegA ZpX), (0x8D, Store RegA Abs), (0x9D, Store RegA AbsX),
+    (0x99, Store RegA AbsY), (0x81, Store RegA IndX), (0x91, Store RegA IndY),
+    -- STX
+    (0x86, Store RegX Zp), (0x96, Store RegX ZpY), (0x8E, Store RegX Abs),
+    -- STY
+    (0x84, Store RegY Zp), (0x94, Store RegY ZpX), (0x8C, Store RegY Abs),
+    -- ASL
+    (0x0A, ModifyA Asl), (0x06, ModifyMem Asl Zp), (0x16, ModifyMem Asl ZpX),
+    (0x0E, ModifyMem Asl Abs), (0x1E, ModifyMem Asl AbsX),
+    -- ROL
+    (0x2A, ModifyA Rol), (0x26, ModifyMem Rol Zp), (0x36, ModifyMem Rol ZpX),
+    (0x2E, ModifyMem Rol Abs), (0x3E, ModifyMem Rol AbsX),
+    -- LSR
+    (0x4A, ModifyA Lsr), (0x46, ModifyMem Lsr Zp), (0x56, ModifyMem Lsr ZpX),
+    (0x4E, ModifyMem Lsr Abs), (0x5E, ModifyMem Lsr AbsX),
+    -- ROR
+    (0x6A, ModifyA Ror), (0x66, ModifyMem Ror Zp), (0x76, ModifyMem Ror ZpX),
+    (0x6E, ModifyMem Ror Abs), (0x7E, ModifyMem Ror AbsX),
+    -- INC
+    (0xE6, ModifyMem Inc Zp), (0xF6, ModifyMem Inc ZpX), (0xEE, ModifyMem Inc Abs),
+    (0xFE, ModifyMem Inc AbsX),
+    -- DEC
+    (0xC6, ModifyMem Dec Zp), (0xD6, ModifyMem Dec ZpX), (0xCE, ModifyMem Dec Abs),
+    (0xDE, ModifyMem Dec AbsX),
+    -- flags, transfers, counters, NOP
+    (0x18, OneByte Clc), (0x38, OneByte Sec), (0x58, OneByte Cli), (0x78, OneByte Sei),
+    (0xB8, OneByte Clv), (0xD8, OneByte Cld), (0xF8, OneByte Sed), (0xAA, OneByte Tax),
+    (0xA8, OneByte Tay), (0x8A, OneByte Txa), (0x98, OneByte Tya), (0xBA, OneByte Tsx),
+    (0x9A, OneByte Txs), (0xE8, OneByte Inx), (0xC8, OneByte Iny), (0xCA, OneByte Dex),
+    (0x88, OneByte Dey), (0xEA, OneByte Nop),
+    -- branches
+    (0x10, Branch Bpl), (0x30, Branch Bmi), (0x50, Branch Bvc), (0x70, Branch Bvs), (0x90, Branch Bcc),
+    (0xB0, Branch Bcs), (0xD0, Branch Bne), (0xF0, Branch Beq),
+    -- stack and jumps
+    (0x48, Pha), (0x08, Php), (0x68, Pla), (0x28, Plp), (0x4C, Jmp), (0x6C, JmpInd), (0x20, Jsr),
+    (0x60, Rts), (0x40, Rti), (0x00, Brk)
+  ]
+
+abbrev pub lookup : ℕ → List (ℕ × Instr) → Option Instr
+lookup op [] = None
+lookup op (row ∷ rest) = cond (eqb op row.0) (Some row.1) (lookup op rest)
+
+abbrev pub decode : ℕ → Option Instr
+decode op = lookup op table

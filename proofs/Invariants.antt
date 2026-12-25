@@ -1,0 +1,122 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Some, cond, length, true, ℕ, ◌-◌, ◌+◌, ◌*◌, ◌<◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?, get_or
+from Rattle.dragster.specs use Good, Shut, cared, cell_under, viewed
+from Rattle.dragster.types use lift-State, Byte, Kept, Lost
+from Rattle.cpu.specs.Step use pins13, run
+from Rattle.dragster.specs.Tape use Deck, deck
+from Rattle.dragster.crate.given use met-go-given
+from Rattle.dragster.crate.given use play-blocks-given, play-sweep-given, play-sweep1-given, play-sweep2-given, play-sweep3-given
+from Rattle.dragster.specs.Blocks use Case, Swept
+from Rattle.dragster.crate.given use lift-boot_good-given, lift-closed-given, lift-draw_good-given, lift-near-given, lift-under-given
+from Rattle.dragster.crate.given use frame-rolled-given, search-extend-given, search-fewest_turns-given, search-finishes-given
+from Rattle.dragster.specs use Start, Valid, best, index, look, rolled, turn
+from Rattle.dragster.types use search-FINISH as FINISH, search-STATES as STATES, search-State as State
+
+abbrev pub search-extend {𝓁} : search-extend-given {𝓁, _}
+search-extend = record {
+  loop-i = λ now. (now.i ≤ STATES) × (length now.new ≡ now.i)
+    × ((s : State) → Valid s → index s < now.i → look now.new s ≡ turn (look now.table.now) s);
+  loop-i-measure = λ now. STATES - now.i;
+}
+
+abbrev pub search-finishes {𝓁} : search-finishes-given {𝓁, _}
+search-finishes = record {
+  loop-k = λ now. (now.k ≤ 512)
+    × ((s : State) → Start s → cond s.clutch 0 256 + s.tach * 8 + s.frame < now.k → look now.table.now s < FINISH);
+  loop-k-measure = λ now. 512 - now.k;
+}
+
+abbrev pub search-fewest_turns {𝓁} : search-fewest_turns-given {𝓁, _}
+search-fewest_turns = record {
+  loop-turns = λ now. (now.turns ≤ now.limit) × (length now.table ≡ STATES)
+    × ((s : State) → Valid s → look now.table s ≡ best now.turns s)
+    × ((k : ℕ) (s : State) → k < now.turns → Start s → best k s < FINISH);
+  loop-turns-measure = λ now. now.limit - now.turns;
+}
+
+abbrev pub frame-rolled {𝓁} : frame-rolled-given {𝓁, _}
+frame-rolled = record {
+  loop-left = λ now. (now.bit ≤ 1) × (rolled now.left now.byte now.bit ≡ rolled now.n now.a now.carry);
+  loop-left-measure = λ now. now.left;
+}
+
+abbrev pub lift-under {𝓁} : lift-under-given {𝓁, _}
+lift-under = record {
+  loop-j = λ now. (now.j ≤ 128)
+    × ((i : ℕ) → i < now.j → cell_under (get_or now.t.now.ram i Lost) (get_or now.u.now.ram i Lost) ≡ true);
+  loop-j-measure = λ now. 128 - now.j;
+}
+
+abbrev pub lift-boot_good {𝓁} : lift-boot_good-given {𝓁, _}
+lift-boot_good = record {
+  loop-j = λ now. (now.j ≤ 128) × (length now.bytes ≡ now.j)
+    × ((i : ℕ) → i < now.j → get_or now.s.now.ram i Lost ≡ Byte (get_or now.bytes i 0));
+  loop-j-measure = λ now. 128 - now.j;
+}
+
+abbrev pub lift-near {𝓁} : lift-near-given {𝓁, _}
+lift-near = record {
+  loop-j = λ now. (now.j ≤ 128)
+    × ((i : ℕ) → i < now.j → cared i ≡ true → cell_under (get_or now.t.now.ram i Lost) (get_or now.u.now.ram i Lost) ≡ true);
+  loop-j-measure = λ now. 128 - now.j;
+}
+
+abbrev pub lift-closed {𝓁} : lift-closed-given {𝓁, _}
+lift-closed = record {
+  loop-k = λ now. (i : ℕ) (s : lift-State) → i < now.k → get_elem? now.seen.now i ≡ Some s
+    → Shut now.rom.now now.seen.now now.top now.avoid (Good now.goal) s;
+  loop-k-measure = λ now. length now.seen - now.k;
+}
+
+abbrev pub lift-draw_good {𝓁} : lift-draw_good-given {𝓁, _}
+lift-draw_good = record {
+  loop-j = λ now. (now.j ≤ 128)
+    × ((i : ℕ) → i < now.j → viewed i ≡ true → get_or now.s.now.ram i Lost ≡ Kept);
+  loop-j-measure = λ now. 128 - now.j;
+}
+
+abbrev pub met-go {𝓁} : met-go-given {𝓁, _}
+met-go = record {
+  loop-i = λ now. (now.i ≤ now.steps)
+    × ((cycles : ℕ) × (run Deck (pins13 Deck deck) now.i now.args.cpu.old now.args.pins.old ≡ (now.cpu.old, now.pins.old, Some cycles)));
+  loop-i-measure = λ now. now.steps - now.i;
+}
+
+abbrev pub play-sweep3 {𝓁} : play-sweep3-given {𝓁, _}
+play-sweep3 = record {
+  loop-v = λ now. (now.v ≤ now.b3)
+    × ((w3 : ℕ) → w3 < now.v → Case now.rom.now now.k now.x now.v0 now.v1 now.v2 w3);
+  loop-v-measure = λ now. now.b3 - now.v;
+}
+
+abbrev pub play-sweep2 {𝓁} : play-sweep2-given {𝓁, _}
+play-sweep2 = record {
+  loop-v = λ now. (now.v ≤ now.b2)
+    × ((w2 w3 : ℕ) → w2 < now.v → w3 < now.b3 → Case now.rom.now now.k now.x now.v0 now.v1 w2 w3);
+  loop-v-measure = λ now. now.b2 - now.v;
+}
+
+abbrev pub play-sweep1 {𝓁} : play-sweep1-given {𝓁, _}
+play-sweep1 = record {
+  loop-v = λ now. (now.v ≤ now.b1)
+    × ((w1 w2 w3 : ℕ) → w1 < now.v → w2 < now.b2 → w3 < now.b3 → Case now.rom.now now.k now.x now.v0 w1 w2 w3);
+  loop-v-measure = λ now. now.b1 - now.v;
+}
+
+abbrev pub play-sweep {𝓁} : play-sweep-given {𝓁, _}
+play-sweep = record {
+  loop-v = λ now. (now.v ≤ now.b0)
+    × ((w0 w1 w2 w3 : ℕ) → w0 < now.v → w1 < now.b1 → w2 < now.b2 → w3 < now.b3
+      → Case now.rom.now now.k now.x w0 w1 w2 w3);
+  loop-v-measure = λ now. now.b0 - now.v;
+}
+
+abbrev pub play-blocks {𝓁} : play-blocks-given {𝓁, _}
+play-blocks = record {
+  loop-k = λ now. (now.k ≤ 40) × ((i : ℕ) → i < now.k → Swept now.rom.now i 0 × Swept now.rom.now i 1);
+  loop-k-measure = λ now. 40 - now.k;
+}

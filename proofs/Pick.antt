@@ -1,0 +1,29 @@
+-- Taking a definition apart one test at a time.
+from RattleGenerated.Prelude use
+    Bool, cond, eqb, false, inl, inr, leb, ltb, not, refl, true, ℕ, ◌&&◌, ◌<◌, ◌||◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from std.Path use ap
+
+pub either : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+either true = inl refl
+either false = inr refl
+
+pub taken : {A : Type 0} (b : Bool) (x y : A) → b ≡ true → cond b x y ≡ x
+taken b x y e = ap (λ t. cond t x y) e
+
+pub skipped : {A : Type 0} (b : Bool) (x y : A) → b ≡ false → cond b x y ≡ y
+skipped b x y e = ap (λ t. cond t x y) e
+
+pub under : (a b : ℕ) → b < a → leb a b ≡ false
+under a b lt = grind_qf
+
+pub below : (a b : ℕ) → leb a b ≡ false → b < a
+below a b e = grind_qf
+
+pub zero-is : (a : ℕ) → eqb a 0 ≡ true → a ≡ 0
+zero-is a e = grind_qf
+
+pub zero-not : (a : ℕ) → eqb a 0 ≡ false → 0 < a
+zero-not a e = grind_qf
+
+pub at-least : (a b : ℕ) → leb a b ≡ true → a ≤ b
+at-least a b e = grind_qf

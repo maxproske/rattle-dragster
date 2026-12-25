@@ -1,0 +1,267 @@
+//! Arithmetic, logic and flags, on the registers alone.
+use crate::{Cond, Cpu, Implied, Modify, Read, Reg};
+
+fn set_nz(cpu: &mut Cpu, v: u8)
+    ensures { cpu.new ≡ specs.set_nz cpu.old v }
+{
+    cpu.zero = v == 0;
+    cpu.negative = (v & 0x80) != 0;
+}
+
+/// Whether adding `m` to `a` left a sum `r` of the wrong sign: both had one sign and `r` has the other.
+fn wrong_sign(a: u8, m: u8, r: u8) -> bool
+    ensures { result ≡ cond (leb 128 a) (leb 128 m && not (leb 128 r)) (not (leb 128 m) && leb 128 r) }
+{
+    (!(a ^ m) & (a ^ r) & 0x80) != 0
+}
+
+fn adc_binary(cpu: &mut Cpu, m: u8)
+    ensures { cpu.new ≡ specs.adc_binary cpu.old m }
+{
+    let carry: u16 = if cpu.carry { 1 } else { 0 };
+    let sum = cpu.a as u16 + m as u16 + carry;
+    let r = (sum & 0xFF) as u8;
+    cpu.overflow = wrong_sign(cpu.a, m, r);
+    cpu.carry = sum > 0xFF;
+    cpu.a = r;
+    set_nz(cpu, r);
+}
+
+fn adc_decimal(cpu: &mut Cpu, m: u8)
+    ensures { cpu.new ≡ specs.adc_decimal cpu.old m }
+{
+    let carry: u8 = if cpu.carry { 1 } else { 0 };
+    let mut low = (cpu.a & 0x0F) + (m & 0x0F) + carry;
+    if low >= 0x0A {
+        low = ((low + 6) & 0x0F) + 0x10;
+    }
+    let sum = (cpu.a & 0xF0) as u16 + (m & 0xF0) as u16 + low as u16;
+    let fixed = if sum >= 0xA0 { sum + 0x60 } else { sum };
+    cpu.zero = cpu.a.wrapping_add(m).wrapping_add(carry) == 0;
+    cpu.negative = (sum & 0x80) != 0;
+    cpu.overflow = wrong_sign(cpu.a, m, (sum & 0xFF) as u8);
+    cpu.carry = fixed > 0xFF;
+    cpu.a = (fixed & 0xFF) as u8;
+}
+
+/// Subtracting is adding the complement, so the same sign test serves.
+fn sbc_binary(cpu: &mut Cpu, m: u8)
+    ensures { cpu.new ≡ specs.sbc_binary cpu.old m }
+{
+    let carry: u16 = if cpu.carry { 1 } else { 0 };
+    let sum = cpu.a as u16 + (!m) as u16 + carry;
+    let r = (sum & 0xFF) as u8;
+    cpu.overflow = wrong_sign(cpu.a, !m, r);
+    cpu.carry = sum > 0xFF;
+    cpu.a = r;
+    set_nz(cpu, r);
+}
+
+fn sbc_decimal(cpu: &mut Cpu, m: u8)
+    ensures { cpu.new ≡ specs.sbc_decimal cpu.old m }
+{
+    let borrow: u8 = if cpu.carry { 0 } else { 1 };
+    let mut low = 0x10 + (cpu.a & 0x0F) - (m & 0x0F) - borrow;
+    if low < 0x10 {
+        low = low.wrapping_sub(6) & 0x0F;
+    }
+    let high = 0x100 + (cpu.a & 0xF0) as u16 + low as u16 - (m & 0xF0) as u16 - 0x10;
+    let fixed = if high < 0x100 { high.wrapping_sub(0x60) } else { high };
+    sbc_binary(cpu, m);
+    cpu.a = (fixed & 0xFF) as u8;
+}
+
+fn compare(cpu: &mut Cpu, r: u8, m: u8)
+    ensures { cpu.new ≡ specs.compare cpu.old r m }
+{
+    cpu.carry = r >= m;
+    cpu.zero = r == m;
+    cpu.negative = (r.wrapping_sub(m) & 0x80) != 0;
+}
+
+fn load_a(cpu: &mut Cpu, v: u8)
+    ensures { cpu.new ≡ specs.load_a cpu.old v }
+{
+    cpu.a = v;
+    set_nz(cpu, v);
+}
+
+pub fn alu(cpu: &mut Cpu, op: Read, m: u8)
+    ensures { cpu.new ≡ specs.alu op cpu.old m }
+{
+    match op {
+        Read::Ora => load_a(cpu, cpu.a | m),
+        Read::And => load_a(cpu, cpu.a & m),
+        Read::Eor => load_a(cpu, cpu.a ^ m),
+        Read::Adc => {
+            if cpu.decimal {
+                adc_decimal(cpu, m)
+            } else {
+                adc_binary(cpu, m)
+            }
+        }
+        Read::Sbc => {
+            if cpu.decimal {
+                sbc_decimal(cpu, m)
+            } else {
+                sbc_binary(cpu, m)
+            }
+        }
+        Read::Cmp => compare(cpu, cpu.a, m),
+        Read::Cpx => compare(cpu, cpu.x, m),
+        Read::Cpy => compare(cpu, cpu.y, m),
+        Read::Bit => {
+            cpu.zero = (cpu.a & m) == 0;
+            cpu.overflow = (m & 0x40) != 0;
+            cpu.negative = (m & 0x80) != 0;
+        }
+        Read::Lda => load_a(cpu, m),
+        Read::Ldx => {
+            cpu.x = m;
+            set_nz(cpu, m);
+        }
+        Read::Ldy => {
+            cpu.y = m;
+            set_nz(cpu, m);
+        }
+    }
+}
+
+/// The new byte of a shift, an increment or a decrement. Sets C, Z and N.
+pub fn modify(cpu: &mut Cpu, op: Modify, m: u8) -> u8
+    ensures value { result ≡ specs.changed op cpu.old m }
+    ensures flags { cpu.new ≡ specs.modify op cpu.old m }
+{
+    let carry: u8 = if cpu.carry { 1 } else { 0 };
+    let r = match op {
+        Modify::Asl => {
+            cpu.carry = (m & 0x80) != 0;
+            m << 1
+        }
+        Modify::Lsr => {
+            cpu.carry = (m & 0x01) != 0;
+            m >> 1
+        }
+        Modify::Rol => {
+            cpu.carry = (m & 0x80) != 0;
+            (m << 1) + carry
+        }
+        Modify::Ror => {
+            cpu.carry = (m & 0x01) != 0;
+            (m >> 1) + (carry << 7)
+        }
+        Modify::Inc => m.wrapping_add(1),
+        Modify::Dec => m.wrapping_sub(1),
+    };
+    set_nz(cpu, r);
+    r
+}
+
+pub fn implied(cpu: &mut Cpu, op: Implied)
+    ensures { cpu.new ≡ specs.implied op cpu.old }
+{
+    match op {
+        Implied::Clc => cpu.carry = false,
+        Implied::Sec => cpu.carry = true,
+        Implied::Cli => cpu.irq_off = false,
+        Implied::Sei => cpu.irq_off = true,
+        Implied::Clv => cpu.overflow = false,
+        Implied::Cld => cpu.decimal = false,
+        Implied::Sed => cpu.decimal = true,
+        Implied::Tax => {
+            cpu.x = cpu.a;
+            set_nz(cpu, cpu.a);
+        }
+        Implied::Tay => {
+            cpu.y = cpu.a;
+            set_nz(cpu, cpu.a);
+        }
+        Implied::Txa => load_a(cpu, cpu.x),
+        Implied::Tya => load_a(cpu, cpu.y),
+        Implied::Tsx => {
+            cpu.x = cpu.s;
+            set_nz(cpu, cpu.s);
+        }
+        Implied::Txs => cpu.s = cpu.x,
+        Implied::Inx => {
+            cpu.x = cpu.x.wrapping_add(1);
+            set_nz(cpu, cpu.x);
+        }
+        Implied::Iny => {
+            cpu.y = cpu.y.wrapping_add(1);
+            set_nz(cpu, cpu.y);
+        }
+        Implied::Dex => {
+            cpu.x = cpu.x.wrapping_sub(1);
+            set_nz(cpu, cpu.x);
+        }
+        Implied::Dey => {
+            cpu.y = cpu.y.wrapping_sub(1);
+            set_nz(cpu, cpu.y);
+        }
+        Implied::Nop => {}
+    }
+}
+
+pub fn register(cpu: &Cpu, reg: Reg) -> u8
+    ensures { result ≡ specs.register reg cpu.now }
+{
+    match reg {
+        Reg::RegA => cpu.a,
+        Reg::RegX => cpu.x,
+        Reg::RegY => cpu.y,
+    }
+}
+
+pub fn taken(cpu: &Cpu, test: Cond) -> bool
+    ensures { result ≡ specs.taken test cpu.now }
+{
+    match test {
+        Cond::Bpl => !cpu.negative,
+        Cond::Bmi => cpu.negative,
+        Cond::Bvc => !cpu.overflow,
+        Cond::Bvs => cpu.overflow,
+        Cond::Bcc => !cpu.carry,
+        Cond::Bcs => cpu.carry,
+        Cond::Bne => !cpu.zero,
+        Cond::Beq => cpu.zero,
+    }
+}
+
+/// The flags as PHP and BRK push them.
+pub fn status(cpu: &Cpu) -> u8
+    ensures { result ≡ specs.status cpu.now }
+{
+    let mut p: u8 = 0x30;
+    if cpu.negative {
+        p += 0x80;
+    }
+    if cpu.overflow {
+        p += 0x40;
+    }
+    if cpu.decimal {
+        p += 0x08;
+    }
+    if cpu.irq_off {
+        p += 0x04;
+    }
+    if cpu.zero {
+        p += 0x02;
+    }
+    if cpu.carry {
+        p += 0x01;
+    }
+    p
+}
+
+/// The flags as PLP and RTI pull them.
+pub fn with_status(cpu: &mut Cpu, p: u8)
+    ensures { cpu.new ≡ specs.with_status cpu.old p }
+{
+    cpu.carry = (p & 0x01) != 0;
+    cpu.zero = (p & 0x02) != 0;
+    cpu.irq_off = (p & 0x04) != 0;
+    cpu.decimal = (p & 0x08) != 0;
+    cpu.overflow = (p & 0x40) != 0;
+    cpu.negative = (p & 0x80) != 0;
+}

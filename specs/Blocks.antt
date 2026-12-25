@@ -1,0 +1,285 @@
+-- BLOCKS: the game's code after the picture, cut into 40 short blocks. It is the vocabulary
+-- of the checker in src/play.rt and claims nothing by itself.
+--
+-- A block starts at `entry`, with a few bytes and registers known (v0 to v3: every value is
+-- tried), and ends at `exit` with the bytes `rams` written. Blocks that start at the same
+-- address differ in `valid`: which values lead to their exit. x is the player whose turn it is.
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, ltb, not, true, ℕ, ◌∷◌, ◌%◌, ◌&&◌, ◌||◌, ◌*◌, ◌+◌, ◌-◌,
+    ◌/◌, ◌<◌, ◌≡◌, ◌≢◌
+from native.List use get_elem?, get_or, replicate, set
+from Rattle.dragster.types use lift-Cell as Cell, Kept, Byte, Lost, lift-State as State, Block
+from Rattle.dragster.specs.Rules use period, rate
+from Rattle.dragster.specs.Frame use dadd, drift, shuffled, top
+from Rattle.dragster.specs.Abstract use Closed, Good, Under
+
+-- ---- States with some bytes of RAM known
+
+abbrev pub lay : State → ℕ → ℕ → State
+lay s j v = cond (ltb j 128) (record s { ram = set s.ram j (Byte v) }) s
+
+abbrev pub lays : State → List (ℕ × ℕ) → State
+lays s [] = s
+lays s (p ∷ rest) = lays (lay s p.0 p.1) rest
+
+-- The stack is empty, and no byte of RAM has been written.
+abbrev pub plain : ℕ → Bool → State
+plain pc d =
+  record { pc = pc; a = None; x = None; y = None; s = Some 0xFF; carry = None; zero = None; decimal = Some d;
+           overflow = None; negative = None; ram = replicate 128 Kept }
+
+-- ---- The blocks
+
+abbrev pub entry : ℕ → ℕ
+entry k =
+  get_or [ 0xF226, 0xF2CB, 0xF2CB, 0xF2E6, 0xF2E6, 0xF2E6, 0xF2E6, 0xF2E9, 0xF31E, 0xF31E, 0xF330, 0xF330, 0xF330, 0xF344,
+           0xF344, 0xF350, 0xF350, 0xF367, 0xF367, 0xF370, 0xF370, 0xF3A0, 0xF3A0, 0xF3A0, 0xF3B3, 0xF3B3, 0xF3BF, 0xF3BF,
+           0xF3D1, 0xF401, 0xF401, 0xF431, 0xF43B, 0xF43B, 0xF466, 0xF466, 0xF46F, 0xF46F, 0xF479, 0xF4A4 ] k 0
+
+abbrev pub exit : ℕ → ℕ
+exit k =
+  get_or [ 0xF2CB, 0xF2E9, 0xF2E6, 0xF2E9, 0xF31E, 0xF31E, 0xF31E, 0xF016, 0xF330, 0xF330, 0xF4A4, 0xF4A4, 0xF344, 0xF367,
+           0xF350, 0xF4A4, 0xF367, 0xF3A0, 0xF370, 0xF4A4, 0xF3A0, 0xF43B, 0xF3B3, 0xF401, 0xF3BF, 0xF3D1, 0xF401, 0xF401,
+           0xF401, 0xF43B, 0xF431, 0xF43B, 0xF466, 0xF466, 0xF46F, 0xF4A4, 0xF479, 0xF4A4, 0xF4A4, 0xF016 ] k 0
+
+-- How many values each of v0 to v3 can have.
+abbrev pub bounds : ℕ → ℕ × ℕ × ℕ × ℕ
+bounds k =
+  cond (eqb k 0) (256, 256, 1, 1)
+  (cond (leb k 2) (256, 32, 32, 1)
+  (cond (leb k 6) (256, 256, 2, 1)
+  (cond (eqb k 7) (256, 1, 1, 1)
+  (cond (leb k 9) (160, 1, 1, 1)
+  (cond (leb k 12) (256, 256, 1, 1)
+  (cond (leb k 14) (160, 256, 1, 1)
+  (cond (leb k 16) (256, 256, 2, 1)
+  (cond (leb k 18) (256, 256, 1, 1)
+  (cond (leb k 20) (2, 256, 1, 1)
+  (cond (leb k 23) (256, 256, 133, 1)
+  (cond (leb k 25) (2, 5, 256, 256)
+  (cond (leb k 28) (32, 5, 1, 1)
+  (cond (leb k 30) (5, 32, 256, 1)
+  (cond (eqb k 31) (256, 32, 1, 1)
+  (cond (leb k 33) (16, 5, 133, 160)
+  (cond (leb k 35) (2, 256, 1, 1)
+  (cond (leb k 37) (256, 256, 1, 1)
+  (cond (eqb k 38) (16, 256, 256, 1) (256, 1, 1, 1)))))))))))))))))))
+
+-- The bytes of RAM that are known at a block's entry.
+abbrev pub cells : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List (ℕ × ℕ)
+cells k x v0 v1 v2 v3 =
+  cond (eqb k 0) [ (0x01, v0), (0x39, v1) ]
+  (cond (leb k 2) [ (0x28, v1), (0x29, v2) ]
+  (cond (leb k 6) [ (0x30, v1), (0x00, v2) ]
+  (cond (eqb k 7) [ (0x02, v0) ]
+  (cond (leb k 9) [ (0x0D, v0), (0x0F, x) ]
+  (cond (leb k 12) [ (0x39, v0), (0x52 + x, v1) ]
+  (cond (leb k 14) [ (0x0D, v0), (0x37 + x, v1) ]
+  (cond (leb k 16) [ (0x35 + x, v0), (0x33 + x, v1) ]
+  (cond (leb k 18) [ (0x40 + x, v0), (0x42 + x, v1) ]
+  (cond (leb k 20) [ (0x3A + x, v1) ]
+  (cond (leb k 23) [ (0x4E + x, v0), (0x01, v1), (0x4C + x, v2) ]
+  (cond (leb k 25) [ (0x4A + x, v2), (0x01, v3) ]
+  (cond (leb k 28) [ (0x28 + x, v0) ]
+  (cond (leb k 30) [ (0x28 + x, v1), (0x40 + x, v2) ]
+  (cond (eqb k 31) [ (0x4E + x, v0), (0x28 + x, v1) ]
+  (cond (leb k 33) [ (0x2D + x, v0), (0x56 + x, v1), (0x4C + x, v2), (0x0D, v3) ]
+  (cond (leb k 35) [ (0x00, v0), (0x4E + x, v1) ]
+  (cond (leb k 37) [ (0x40 + x, v0), (0x01, v1) ]
+  (cond (eqb k 38) [ (0x2D + x, v0), (0x2B + x, v1), (0x02, v2) ]
+  (cond (eqb k 39) [ (0x02, v0) ] [])))))))))))))))))))
+
+-- The registers and flags that are known at a block's entry.
+abbrev pub in_a : ℕ → ℕ → Option ℕ
+in_a k v0 = cond (leb 1 k && leb k 6) (Some v0) None
+
+abbrev pub in_x : ℕ → ℕ → Option ℕ
+in_x k x = cond (eqb k 1 || eqb k 2 || leb 10 k) (Some x) None
+
+abbrev pub in_y : ℕ → ℕ → ℕ → Option ℕ
+in_y k v0 v1 = cond (leb 24 k && leb k 28) (Some v1) (cond (eqb k 29 || eqb k 30) (Some v0) None)
+
+abbrev pub in_c : ℕ → ℕ → ℕ → Option Bool
+in_c k v0 v2 = cond (eqb k 15 || eqb k 16) (Some (eqb v2 1)) (cond (eqb k 19 || eqb k 20) (Some (eqb v0 1)) None)
+
+abbrev pub in_n : ℕ → ℕ → Option Bool
+in_n k v0 = cond (eqb k 24 || eqb k 25) (Some (eqb v0 1)) None
+
+-- The half of the sticks' byte that is player x's.
+abbrev pub half : ℕ → ℕ → ℕ
+half x a = cond (eqb x 0) (a / 16) (a % 16)
+
+abbrev pub mid_of : ℕ → ℕ → ℕ
+mid_of v0 v2 = dadd v0 0x03 (v2 % 2)
+
+abbrev pub high_of : ℕ → ℕ → ℕ → ℕ
+high_of v0 v1 v2 = dadd v1 0 (mid_of v0 v2 / 256)
+
+abbrev pub gear_of : ℕ → ℕ
+gear_of v = cond (leb 128 v) 0 v
+
+abbrev pub gas_of : ℕ → ℕ → ℕ → Bool
+gas_of v0 v2 v3 = eqb v0 0 && (eqb v2 0 || eqb (v3 / 2 % 2) 1)
+
+abbrev pub drags : ℕ → ℕ → ℕ → Bool
+drags v0 v1 v2 = not (eqb v0 0) && (ltb v2 (top v0 v1) && leb 16 (top v0 v1 - v2))
+
+abbrev pub held : ℕ → ℕ
+held v0 = v0 / 4 % 2 * 4
+
+abbrev pub tidy : ℕ → ℕ → Bool
+tidy v1 v2 = leb (v2 % 128) 4 && eqb v1 (cond (leb 128 v2) 0 4)
+
+abbrev pub early : ℕ → ℕ → ℕ → Bool
+early v0 v1 v3 = not (eqb (held v0) v1) && (not (eqb (held v0) 0) && not (eqb v3 0))
+
+abbrev pub shift_up : ℕ → ℕ
+shift_up v2 = cond (leb 4 ((v2 + 1) % 256 % 128)) 4 ((v2 + 1) % 256 % 128)
+
+abbrev pub lane_of : ℕ → ℕ → ℕ → ℕ
+lane_of v0 v1 v2 = (v1 + drift v2 v0) % 256
+
+-- Which values lead to this block's exit.
+abbrev pub valid_a : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+valid_a k x v0 v1 v2 v3 =
+  cond (eqb k 0) true
+  (cond (eqb k 1) (eqb v1 0 && (eqb v2 0 && eqb (half x v0) 7))
+  (cond (eqb k 2) (not (eqb v1 0 && (eqb v2 0 && eqb (half x v0) 7)))
+  (cond (eqb k 3) (eqb (v0 % 2) 0)
+  (cond (eqb k 4) (eqb (v0 % 2) 1 && eqb (v0 / 2 % 2) 1)
+  (cond (eqb k 5) (eqb (v0 % 2) 1 && (eqb (v0 / 2 % 2) 0 && (eqb v1 0 || ltb 128 v1)))
+  (cond (eqb k 6) (eqb (v0 % 2) 1 && (eqb (v0 / 2 % 2) 0 && not (eqb v1 0 || ltb 128 v1)))
+  (cond (eqb k 7) (not (eqb v0 0))
+  (cond (eqb k 8) (eqb v0 1)
+  (cond (eqb k 9) (not (eqb v0 1))
+  true)))))))))
+
+abbrev pub valid_b : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+valid_b k x v0 v1 v2 v3 =
+  cond (eqb k 10) (leb 128 v0)
+  (cond (eqb k 11) (ltb v0 128 && not (eqb v1 0))
+  (cond (eqb k 12) (ltb v0 128 && eqb v1 0)
+  (cond (eqb k 13) (not (eqb v0 0))
+  (cond (eqb k 14) (eqb v0 0)
+  (cond (eqb k 15) (leb 256 (high_of v0 v1 v2))
+  (cond (eqb k 16) (not (leb 256 (high_of v0 v1 v2)))
+  (cond (eqb k 17) (eqb v0 0)
+  (cond (eqb k 18) (not (eqb v0 0))
+  (cond (eqb k 19) (ltb 0x60 ((v1 + v0 % 2) % 256))
+  true)))))))))
+
+abbrev pub valid_c : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+valid_c k x v0 v1 v2 v3 =
+  cond (eqb k 20) (not (ltb 0x60 ((v1 + v0 % 2) % 256)))
+  (cond (eqb k 21) (not (eqb v0 0))
+  (cond (eqb k 22) (eqb v0 0 && (leb (v2 % 128) 4 && eqb (v1 / 2 % period (gear_of v2)) 0))
+  (cond (eqb k 23) (eqb v0 0 && (leb (v2 % 128) 4 && not (eqb (v1 / 2 % period (gear_of v2)) 0)))
+  (cond (eqb k 24) (gas_of v0 v2 v3)
+  (cond (eqb k 25) (not (gas_of v0 v2 v3))
+  (cond (eqb k 26) (leb 32 (v0 + rate v1))
+  (cond (eqb k 27) (not (leb 32 (v0 + rate v1)))
+  (cond (eqb k 28) true
+  (cond (eqb k 29) (not (drags v0 v1 v2))
+  true)))))))))
+
+abbrev pub valid_d : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+valid_d k x v0 v1 v2 v3 =
+  cond (eqb k 30) (drags v0 v1 v2)
+  (cond (eqb k 31) true
+  (cond (eqb k 32) (tidy v1 v2 && early v0 v1 v3)
+  (cond (eqb k 33) (tidy v1 v2 && not (early v0 v1 v3))
+  (cond (eqb k 34) (eqb (v0 % 2) 1 && eqb v1 0)
+  (cond (eqb k 35) (not (eqb (v0 % 2) 1 && eqb v1 0))
+  (cond (eqb k 36) (not (eqb v0 0) && eqb (v1 / 2 % 4) 0)
+  (cond (eqb k 37) (not (not (eqb v0 0) && eqb (v1 / 2 % 4) 0))
+  true)))))))
+
+abbrev pub valid : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+valid k x v0 v1 v2 v3 =
+  cond (ltb k 10) (valid_a k x v0 v1 v2 v3)
+    (cond (ltb k 20) (valid_b k x v0 v1 v2 v3)
+      (cond (ltb k 30) (valid_c k x v0 v1 v2 v3) (valid_d k x v0 v1 v2 v3)))
+
+-- The bytes of RAM that a block has written when it ends.
+abbrev pub rams : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List (ℕ × ℕ)
+rams k x v0 v1 v2 v3 =
+  cond (eqb k 0)
+    [ (0x0F, v0 % 2), (0x01, (v0 + 1) % 256)
+    , (0x39, cond (eqb ((v0 + 1) % 256) 0) (cond (eqb v1 255) 128 ((v1 + 1) % 256)) v1) ]
+  (cond (leb k 2) [ (0x2D, v0 / 16), (0x2E, v0 % 16) ]
+  (cond (eqb k 3) []
+  (cond (eqb k 4) [ (0x30, 0) ]
+  (cond (eqb k 5)
+    [ (0x00, (v2 + 1) % 256 % 2), (0x39, (v2 + 1) % 256 % 2), (0x4C, (v2 + 1) % 256 % 2 + 1), (0x4D, 0x0A), (0x0D, 0)
+    , (0x02, 1), (0x33, 0xAA), (0x34, 0xAA), (0x35, 0xAA), (0x36, 0xAA), (0x2B, 4), (0x2C, 4), (0x56, 4), (0x57, 4)
+    , (0x54, 0), (0x52, 0x1E), (0x53, 0x1E), (0x30, 0x1E) ]
+  (cond (eqb k 6) [ (0x30, cond (eqb v1 0) 0 (v1 - 1)) ]
+  (cond (eqb k 7)
+    [ (0x39, 0), (0x3A, 0), (0x3B, 0), (0x40, 0), (0x41, 0), (0x42, 0), (0x43, 0), (0x4A, 0), (0x4B, 0), (0x4C, 0)
+    , (0x4D, 0), (0x4E, 0), (0x4F, 0), (0x52, 0), (0x53, 0), (0x54, 0), (0x55, 0), (0x56, 4), (0x57, 4), (0x33, 0xAA)
+    , (0x34, 0xAA), (0x35, 0xAA), (0x36, 0xAA), (0x2B, 4), (0x2C, 4), (0x0D, 0x9F), (0x02, 1) ]
+  (cond (eqb k 8) [ (0x0D, 0), (0x33, 0), (0x34, 0), (0x35, 0), (0x36, 0), (0x37, 0), (0x38, 0) ]
+  (cond (eqb k 9) [ (0x0D, cond (eqb v0 0) 0 (v0 - 1)) ]
+  (cond (eqb k 11) [ (0x52 + x, 1), (0x28 + x, 0) ]
+  (cond (eqb k 14) [ (0x37 + x, dadd v1 0x34 0 % 256) ]
+  (cond (eqb k 15) [ (0x35 + x, 0x99), (0x33 + x, 0x99), (0x52 + x, 1), (0x28 + x, 0) ]
+  (cond (eqb k 16) [ (0x35 + x, mid_of v0 v2 % 256), (0x33 + x, high_of v0 v1 v2 % 256) ]
+  (cond (eqb k 18) [ (0x42 + x, (v0 + v1) % 256) ]
+  (cond (eqb k 19) [ (0x3A + x, (v1 + v0 % 2) % 256), (0x52 + x, 1), (0x28 + x, 0) ]
+  (cond (eqb k 20) [ (0x3A + x, (v1 + v0 % 2) % 256) ]
+  (cond (eqb k 26) [ (0x39, 0x0C), (0x28 + x, 0), (0x54 + x, 1), (0x2B + x, 4), (0x4E + x, 0x1A) ]
+  (cond (eqb k 27) [ (0x39, 0x0C), (0x28 + x, (v0 + rate v1) % 256) ]
+  (cond (eqb k 28) [ (0x28 + x, cond (ltb v0 (rate v1)) 0 (v0 - rate v1)) ]
+  (cond (eqb k 29 || eqb k 30)
+    [ (0x40 + x, cond (eqb v0 0 || eqb (top v0 v1) v2) v2 (cond (ltb (top v0 v1) v2) (v2 - 1) ((v2 + 2) % 256))) ]
+  (cond (eqb k 31) [ (0x28 + x, cond (eqb v0 0) ((v1 + 255) % 256) v1) ]
+  (cond (eqb k 32) [ (0x56 + x, 4), (0x54 + x, 0x1D), (0x4C + x, shift_up v2) ]
+  (cond (eqb k 33)
+    [ (0x56 + x, held v0)
+    , (0x4C + x, cond (eqb (held v0) v1) v2 (cond (eqb (held v0) 0) (v2 % 128 + 128) (shift_up v2))) ]
+  (cond (eqb k 38)
+    [ (0x2B + x, cond (leb 128 (lane_of v0 v1 v2)) 0 (cond (leb 8 (lane_of v0 v1 v2)) 8 (lane_of v0 v1 v2)))
+    , (0x4A + x, cond (leb 8 (lane_of v0 v1 v2)) 1 0) ]
+  (cond (eqb k 39) [ (0x02, shuffled v0) ] []))))))))))))))))))))))))
+
+-- The registers and flags that are known when a block ends.
+abbrev pub out_x : ℕ → ℕ → ℕ → Option ℕ
+out_x k x v0 = cond (eqb k 0) (Some (v0 % 2)) (cond (leb 8 k && leb k 38) (Some x) None)
+
+abbrev pub out_y : ℕ → ℕ → ℕ → Option ℕ
+out_y k v1 v2 = cond (eqb k 22 || eqb k 23) (Some (gear_of v2)) (cond (leb 24 k && leb k 28) (Some v1) None)
+
+abbrev pub out_c : ℕ → ℕ → ℕ → Option Bool
+out_c k v0 v1 = cond (eqb k 14) (Some (leb 256 (dadd v1 0x34 0))) (cond (eqb k 18) (Some (leb 256 (v0 + v1))) None)
+
+abbrev pub start : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → State
+start k x v0 v1 v2 v3 =
+  record (lays (plain (entry k) (eqb k 15 || eqb k 16)) (cells k x v0 v1 v2 v3)) {
+    a = in_a k v0; x = in_x k x; y = in_y k v0 v1; carry = in_c k v0 v2; negative = in_n k v0 }
+
+abbrev pub want : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → State
+want k x v0 v1 v2 v3 =
+  record (lays (lays (plain (exit k) (eqb k 14)) (cells k x v0 v1 v2 v3)) (rams k x v0 v1 v2 v3)) {
+    x = out_x k x v0; y = out_y k v1 v2; carry = out_c k v0 v1 }
+
+-- ---- What the checker finds
+
+-- A closed set of states from `s`: no run from it passes the top of a picture, and at w's
+-- address a run is in a state that says, of the processor and the game's bytes, all that w says.
+abbrev pub Hop : List ℕ → State → State → Type 0
+Hop rom s w =
+  (s.pc ≢ w.pc) × (s.pc ≢ 0xF016)
+  × ((seen : List State) × (s0 : State) × (get_elem? seen 0 ≡ Some s0) × Under s s0
+    × Closed rom seen w.pc 0xF016 (Good (Block w)))
+
+abbrev pub Case : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Case rom k x v0 v1 v2 v3 = valid k x v0 v1 v2 v3 ≡ true → Hop rom (start k x v0 v1 v2 v3) (want k x v0 v1 v2 v3)
+
+abbrev pub Swept : List ℕ → ℕ → ℕ → Type 0
+Swept rom k x =
+  (v0 v1 v2 v3 : ℕ) → v0 < (bounds k).0 → v1 < (bounds k).1 → v2 < (bounds k).2 → v3 < (bounds k).3
+  → Case rom k x v0 v1 v2 v3
+
+-- Every block, for both players.
+abbrev pub Sweeps : List ℕ → Type 0
+Sweeps rom = (k : ℕ) → k < 40 → Swept rom k 0 × Swept rom k 1

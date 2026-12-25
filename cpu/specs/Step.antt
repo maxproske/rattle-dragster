@@ -1,0 +1,311 @@
+-- One whole instruction: every read and write that the processor makes, in order, and
+-- what is left in the registers. A cycle is one bus access, so the cycles are counted here
+-- beside the accesses.
+--
+-- To check against: https://www.nesdev.org/6502_cpu.txt, which lists each instruction
+-- cycle by cycle, and the MOS hardware manual, appendix A.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, None, Option, Some, cond, eqb, false, leb, not, true, ℕ,
+    ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌||◌
+from Rattle.cpu.types use
+    Cpu, Instr, ReadImm, ReadMem, Store, ModifyMem, ModifyA, OneByte, Branch, Pha, Php, Pla, Plp, Jmp, JmpInd, Jsr,
+    Rts, Rti, Brk, Mode, Zp, ZpX, ZpY, Abs, AbsX, AbsY, IndX, IndY
+from Rattle.cpu.specs.Decode use decode
+from Rattle.cpu.specs.Ops use alu, changed, implied, load_a, modify, register, status, taken, with_status
+
+-- What the processor is wired to, as functions on a state B of whatever is out there.
+-- A read may change that state, as reading a timer does.
+pub record Bus (B : Type 0) : Type 0 where
+  pub value : B → ℕ → ℕ
+  pub after_read : B → ℕ → B
+  pub after_write : B → ℕ → ℕ → B
+
+abbrev pub bus : (B : Type 0) → (B → ℕ → ℕ) → (B → ℕ → B) → (B → ℕ → ℕ → B) → Bus B
+bus B value after_read after_write = record { value = value; after_read = after_read; after_write = after_write }
+
+-- The 6507 has address pins A0 to A12 only, so whatever is out there sees 13 bits.
+abbrev pub pins13 : (B : Type 0) → Bus B → Bus B
+pins13 B wide = record {
+    value = λ b addr. wide.value b (addr % 8192);
+    after_read = λ b addr. wide.after_read b (addr % 8192);
+    after_write = λ b addr v. wide.after_write b (addr % 8192) v;
+  }
+
+-- ---- Addresses are 16 bits, low byte first.
+
+abbrev pub low : ℕ → ℕ
+low w = w % 256
+
+abbrev pub high : ℕ → ℕ
+high w = w / 256
+
+abbrev pub word : ℕ → ℕ → ℕ
+word l h = h * 256 + l
+
+-- The address k after pc. It wraps at the top of memory.
+abbrev pub ahead : ℕ → ℕ → ℕ
+ahead pc k = (pc + k) % 65536
+
+-- The stack is page 1, and the pointer wraps within it.
+abbrev pub stack : ℕ → ℕ
+stack s = 256 + s % 256
+
+-- ---- Finding an operand in memory. The opcode has been read; pc is still at it.
+
+-- The address found, the bus after the reads that found it, and how many reads.
+pub record Found (B : Type 0) : Type 0 where
+  pub addr : ℕ
+  pub bus : B
+  pub cycles : ℕ
+
+abbrev pub bytes : Mode → ℕ
+bytes Zp = 2
+bytes ZpX = 2
+bytes ZpY = 2
+bytes Abs = 3
+bytes AbsX = 3
+bytes AbsY = 3
+bytes IndX = 2
+bytes IndY = 2
+
+-- The two operand bytes as an address.
+abbrev pub absolute : {B : Type 0} → Bus B → Cpu → B → Found B
+absolute bus c b =
+  let l = bus.value b (ahead c.pc 1) in
+  let b1 = bus.after_read b (ahead c.pc 1) in
+  let h = bus.value b1 (ahead c.pc 2) in
+  record { addr = word l h; bus = bus.after_read b1 (ahead c.pc 2); cycles = 2 }
+
+-- An index is added to the low byte first. If that carries, the processor spends a cycle
+-- reading the address whose high byte is still the old one. An instruction that writes
+-- always spends that cycle.
+abbrev pub indexed : {B : Type 0} → Bus B → Bool → ℕ → ℕ → B → Found B
+indexed bus writes base index b =
+  let addr = (base + index) % 65536 in
+  cond (writes || not (eqb (high addr) (high base)))
+    (record { addr = addr; bus = bus.after_read b (word (low addr) (high base)); cycles = 1 })
+    (record { addr = addr; bus = b; cycles = 0 })
+
+-- In page zero an index wraps within the page. The processor reads the unindexed address
+-- while it adds.
+abbrev pub zero_page_indexed : {B : Type 0} → Bus B → ℕ → Cpu → B → Found B
+zero_page_indexed bus index c b =
+  let base = bus.value b (ahead c.pc 1) in
+  let b1 = bus.after_read b (ahead c.pc 1) in
+  record { addr = (base + index) % 256; bus = bus.after_read b1 base; cycles = 2 }
+
+abbrev pub find : {B : Type 0} → Bus B → Bool → Mode → Cpu → B → Found B
+find bus writes Zp c b =
+  record { addr = bus.value b (ahead c.pc 1); bus = bus.after_read b (ahead c.pc 1); cycles = 1 }
+find bus writes ZpX c b = zero_page_indexed bus c.x c b
+find bus writes ZpY c b = zero_page_indexed bus c.y c b
+find bus writes Abs c b = absolute bus c b
+find bus writes AbsX c b =
+  let base = absolute bus c b in
+  let f = indexed bus writes base.addr c.x base.bus in
+  record f { cycles = 2 + f.cycles }
+find bus writes AbsY c b =
+  let base = absolute bus c b in
+  let f = indexed bus writes base.addr c.y base.bus in
+  record f { cycles = 2 + f.cycles }
+-- (zp,X): the pointer is in page zero at the operand plus X.
+find bus writes IndX c b =
+  let at = zero_page_indexed bus c.x c b in
+  let l = bus.value at.bus at.addr in
+  let b1 = bus.after_read at.bus at.addr in
+  let h = bus.value b1 ((at.addr + 1) % 256) in
+  record { addr = word l h; bus = bus.after_read b1 ((at.addr + 1) % 256); cycles = 4 }
+-- (zp),Y: the pointer is in page zero at the operand, and Y is added to what it holds.
+find bus writes IndY c b =
+  let at = bus.value b (ahead c.pc 1) in
+  let b1 = bus.after_read b (ahead c.pc 1) in
+  let l = bus.value b1 at in
+  let b2 = bus.after_read b1 at in
+  let h = bus.value b2 ((at + 1) % 256) in
+  let f = indexed bus writes (word l h) c.y (bus.after_read b2 ((at + 1) % 256)) in
+  record f { cycles = 3 + f.cycles }
+
+-- ---- One instruction
+
+-- The registers and the bus after it, and the cycles it took, the opcode's included.
+pub record After (B : Type 0) : Type 0 where
+  pub cpu : Cpu
+  pub bus : B
+  pub cycles : ℕ
+
+abbrev pub jump : Cpu → ℕ → Cpu
+jump c to = record c { pc = to }
+
+-- A branch's operand is a signed distance from the next instruction.
+abbrev pub target : ℕ → ℕ → ℕ
+target from distance = cond (leb 128 distance) ((from + distance + 65280) % 65536) ((from + distance) % 65536)
+
+abbrev pub exec : {B : Type 0} → Bus B → Instr → Cpu → B → After B
+exec bus (ReadImm op) c b =
+  record {
+    cpu = jump (alu op c (bus.value b (ahead c.pc 1))) (ahead c.pc 2);
+    bus = bus.after_read b (ahead c.pc 1);
+    cycles = 2;
+  }
+exec bus (ReadMem op mode) c b =
+  let f = find bus false mode c b in
+  record {
+    cpu = jump (alu op c (bus.value f.bus f.addr)) (ahead c.pc (bytes mode));
+    bus = bus.after_read f.bus f.addr;
+    cycles = 2 + f.cycles;
+  }
+exec bus (Store reg mode) c b =
+  let f = find bus true mode c b in
+  record {
+    cpu = jump c (ahead c.pc (bytes mode));
+    bus = bus.after_write f.bus f.addr (register reg c);
+    cycles = 2 + f.cycles;
+  }
+-- The old byte is written back while the new one is worked out.
+exec bus (ModifyMem op mode) c b =
+  let f = find bus true mode c b in
+  let old = bus.value f.bus f.addr in
+  let b1 = bus.after_write (bus.after_read f.bus f.addr) f.addr old in
+  record {
+    cpu = jump (modify op c old) (ahead c.pc (bytes mode));
+    bus = bus.after_write b1 f.addr (changed op c old);
+    cycles = 4 + f.cycles;
+  }
+-- A one-byte instruction reads the next byte and ignores it.
+exec bus (ModifyA op) c b =
+  record {
+    cpu = jump (record (modify op c c.a) { a = changed op c c.a }) (ahead c.pc 1);
+    bus = bus.after_read b (ahead c.pc 1);
+    cycles = 2;
+  }
+exec bus (OneByte op) c b =
+  record { cpu = jump (implied op c) (ahead c.pc 1); bus = bus.after_read b (ahead c.pc 1); cycles = 2 }
+-- A branch that is taken reads the next opcode's address and drops it. If the target is in
+-- another page, it also reads the address whose high byte is still the old one.
+exec bus (Branch test) c b =
+  let next = ahead c.pc 2 in
+  let to = target next (bus.value b (ahead c.pc 1)) in
+  let b1 = bus.after_read b (ahead c.pc 1) in
+  cond (taken test c)
+    (cond (eqb (high to) (high next))
+      (record { cpu = jump c to; bus = bus.after_read b1 next; cycles = 3 })
+      (record { cpu = jump c to; bus = bus.after_read (bus.after_read b1 next) (word (low to) (high next)); cycles = 4 }))
+    (record { cpu = jump c next; bus = b1; cycles = 2 })
+exec bus Pha c b =
+  record {
+    cpu = record c { s = (c.s + 255) % 256; pc = ahead c.pc 1 };
+    bus = bus.after_write (bus.after_read b (ahead c.pc 1)) (stack c.s) c.a;
+    cycles = 3;
+  }
+exec bus Php c b =
+  record {
+    cpu = record c { s = (c.s + 255) % 256; pc = ahead c.pc 1 };
+    bus = bus.after_write (bus.after_read b (ahead c.pc 1)) (stack c.s) (status c);
+    cycles = 3;
+  }
+-- A pull reads the stack where the pointer is, then moves the pointer up and reads again.
+exec bus Pla c b =
+  let b1 = bus.after_read (bus.after_read b (ahead c.pc 1)) (stack c.s) in
+  record {
+    cpu = load_a (record c { s = (c.s + 1) % 256; pc = ahead c.pc 1 }) (bus.value b1 (stack (c.s + 1)));
+    bus = bus.after_read b1 (stack (c.s + 1));
+    cycles = 4;
+  }
+exec bus Plp c b =
+  let b1 = bus.after_read (bus.after_read b (ahead c.pc 1)) (stack c.s) in
+  record {
+    cpu = with_status (record c { s = (c.s + 1) % 256; pc = ahead c.pc 1 }) (bus.value b1 (stack (c.s + 1)));
+    bus = bus.after_read b1 (stack (c.s + 1));
+    cycles = 4;
+  }
+exec bus Jmp c b =
+  let to = absolute bus c b in
+  record { cpu = jump c to.addr; bus = to.bus; cycles = 3 }
+-- The pointer's high byte is read from the pointer's own page, even from $xxFF.
+exec bus JmpInd c b =
+  let at = absolute bus c b in
+  let l = bus.value at.bus at.addr in
+  let b1 = bus.after_read at.bus at.addr in
+  let second = word ((at.addr + 1) % 256) (high at.addr) in
+  record { cpu = jump c (word l (bus.value b1 second)); bus = bus.after_read b1 second; cycles = 5 }
+-- JSR pushes the address of its own last byte, and reads its high operand byte only after.
+exec bus Jsr c b =
+  let l = bus.value b (ahead c.pc 1) in
+  let b1 = bus.after_read (bus.after_read b (ahead c.pc 1)) (stack c.s) in
+  let b2 = bus.after_write b1 (stack c.s) (high (ahead c.pc 2)) in
+  let b3 = bus.after_write b2 (stack (c.s + 255)) (low (ahead c.pc 2)) in
+  record {
+    cpu = record c { s = (c.s + 254) % 256; pc = word l (bus.value b3 (ahead c.pc 2)) };
+    bus = bus.after_read b3 (ahead c.pc 2);
+    cycles = 6;
+  }
+-- RTS pulls that address, reads it, and goes on from the byte after.
+exec bus Rts c b =
+  let b1 = bus.after_read (bus.after_read b (ahead c.pc 1)) (stack c.s) in
+  let l = bus.value b1 (stack (c.s + 1)) in
+  let b2 = bus.after_read b1 (stack (c.s + 1)) in
+  let back = word l (bus.value b2 (stack (c.s + 2))) in
+  record {
+    cpu = record c { s = (c.s + 2) % 256; pc = ahead back 1 };
+    bus = bus.after_read (bus.after_read b2 (stack (c.s + 2))) back;
+    cycles = 6;
+  }
+exec bus Rti c b =
+  let b1 = bus.after_read (bus.after_read b (ahead c.pc 1)) (stack c.s) in
+  let p = bus.value b1 (stack (c.s + 1)) in
+  let b2 = bus.after_read b1 (stack (c.s + 1)) in
+  let l = bus.value b2 (stack (c.s + 2)) in
+  let b3 = bus.after_read b2 (stack (c.s + 2)) in
+  record {
+    cpu = with_status (record c { s = (c.s + 3) % 256; pc = word l (bus.value b3 (stack (c.s + 3))) }) p;
+    bus = bus.after_read b3 (stack (c.s + 3));
+    cycles = 6;
+  }
+-- BRK skips a byte, pushes the address after it and the flags, and goes through the
+-- vector at $FFFE. The NMOS chip leaves D as it is.
+exec bus Brk c b =
+  let b1 = bus.after_write (bus.after_read b (ahead c.pc 1)) (stack c.s) (high (ahead c.pc 2)) in
+  let b2 = bus.after_write b1 (stack (c.s + 255)) (low (ahead c.pc 2)) in
+  let b3 = bus.after_write b2 (stack (c.s + 254)) (status c) in
+  let l = bus.value b3 0xFFFE in
+  let b4 = bus.after_read b3 0xFFFE in
+  record {
+    cpu = record c { s = (c.s + 253) % 256; pc = word l (bus.value b4 0xFFFF); irq_off = true };
+    bus = bus.after_read b4 0xFFFF;
+    cycles = 7;
+  }
+
+-- Read the opcode at pc and run it. An undocumented opcode is read and then nothing
+-- else happens: the registers stay, and there is no cycle count.
+abbrev pub step : (B : Type 0) → Bus B → Cpu → B → Cpu × B × Option ℕ
+step B bus c b =
+  elim (decode (bus.value b c.pc)) [
+    None ↦ (c, bus.after_read b c.pc, None)
+  | Some instr ↦
+      let after = exec bus instr c (bus.after_read b c.pc) in
+      (after.cpu, after.bus, Some after.cycles)
+  ]
+
+-- ---- Several instructions
+
+-- n instructions, one after another, and the cycles they took together. It stops at an
+-- undocumented opcode, with None.
+abbrev pub run : (B : Type 0) → Bus B → ℕ → Cpu → B → Cpu × B × Option ℕ
+run B bus zero c b = (c, b, Some 0)
+run B bus (suc n) c b =
+  let one = step B bus c b in
+  elim one.2 [
+    None ↦ one
+  | Some cycles ↦
+      let rest = run B bus n one.0 one.1 in
+      (rest.0, rest.1, elim rest.2 [ None ↦ None | Some more ↦ Some (cycles + more) ])
+  ]
+
+-- ---- Names for the contracts in src/
+
+abbrev pub found : {B : Type 0} → ℕ → B → ℕ → Found B
+found addr b cycles = record { addr = addr; bus = b; cycles = cycles }
+
+abbrev pub after : {B : Type 0} → Cpu → B → ℕ → After B
+after c b cycles = record { cpu = c; bus = b; cycles = cycles }

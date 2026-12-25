@@ -1,0 +1,8 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# Runs single-instruction test vectors through the core. See ../vectors.py.
+rattle_binary(
+    name = "harness",
+    deps = ["//cpu", "@rattle//library/std"],
+    o3 = True,
+)

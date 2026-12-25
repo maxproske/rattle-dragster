@@ -1,0 +1,35 @@
+-- The console as the 6507 sees it through its 13 address pins: the cartridge, 128 bytes of
+-- RAM, and everything else. Nothing is said of the video chip, the ports, the timer or the
+-- line that halts the processor: a read of any of them returns whatever `world` says.
+from RattleGenerated.Prelude use Bool, List, cond, eqb, ℕ, ◌%◌, ◌&&◌, ◌+◌, ◌/◌, ◌||◌
+from native.List use get_or
+from Rattle.cpu.specs.Step use Bus
+
+-- The RAM, and how many reads the other chips have answered.
+pub record Atari : Type 0 where
+  pub ram : ℕ → ℕ
+  pub heard : ℕ
+
+-- A12 selects the cartridge.
+abbrev pub in_rom : ℕ → Bool
+in_rom addr = eqb (addr / 4096 % 2) 1
+
+-- Without A12, A7 set and A9 clear select the RAM.
+abbrev pub in_ram : ℕ → Bool
+in_ram addr = eqb (addr / 4096 % 2) 0 && (eqb (addr / 128 % 2) 1 && eqb (addr / 512 % 2) 0)
+
+abbrev pub written : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ
+written ram at v k = cond (eqb k at) v (ram k)
+
+-- `rom` is the cartridge's 2048 bytes, which answer at every address with A12. The RAM
+-- returns the byte last written, at each of its mirrors. `world` is every byte that the
+-- rest of the console ever returns, in the order in which it is asked. Every read is cut
+-- to a byte here, so nothing has to be assumed of the three sources.
+abbrev pub atari : List ℕ → (ℕ → ℕ) → Bus Atari
+atari rom world = record {
+    value = λ b addr.
+      cond (in_rom addr) (get_or rom (addr % 2048) 0 % 256)
+        (cond (in_ram addr) (b.ram (addr % 128) % 256) (world b.heard % 256));
+    after_read = λ b addr. cond (in_rom addr || in_ram addr) b (record b { heard = b.heard + 1 });
+    after_write = λ b addr v. cond (in_ram addr) (record b { ram = written b.ram (addr % 128) v }) b;
+  }

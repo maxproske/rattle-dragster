@@ -1,0 +1,6 @@
+# The game is not part of this repo.
+*.a26
+*.bin
+*.rom
+__pycache__/
+.DS_Store

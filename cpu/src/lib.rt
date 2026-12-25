@@ -1,0 +1,162 @@
+//! The MOS 6507, an instruction at a time.
+//!
+//! `step` runs one instruction against a `Bus` and returns how many cycles it took. Each
+//! cycle is one read or one write, made in the order that the chip makes them. What a step
+//! does is said in specs/, and this code is proved equal to it.
+#![targets("x86_64-linux")]
+#![total]
+
+mod decode;
+mod exec;
+mod ops;
+mod pins;
+
+pub use decode::decode;
+pub use exec::step;
+pub use ops::{alu, modify};
+pub use pins::{step_6507, Pins13};
+
+/// What the address and data pins are wired to. One call is one cycle.
+///
+/// A bus is free to change on a read, as a timer or a latch does. To hold the processor
+/// with RDY, which stops it only on a read, spend the wait inside that `read`.
+pub trait Bus {
+    /// The byte that a read of an address returns.
+    ghost value: { Self → ℕ → ℕ };
+    /// The bus after that read.
+    ghost after_read: { Self → ℕ → Self };
+    /// The bus after a byte is written to an address.
+    ghost after_write: { Self → ℕ → ℕ → Self };
+
+    fn read(&mut self, addr: u16) -> u8
+        ensures value { result ≡ value self.old addr }
+        ensures state { self.new ≡ after_read self.old addr };
+
+    fn write(&mut self, addr: u16, val: u8)
+        ensures { self.new ≡ after_write self.old addr val };
+}
+
+/// The registers. The six flags are apart; they are packed into a byte only on the stack.
+#[derive(Clone, Copy)]
+pub struct Cpu {
+    pub a: u8,
+    pub x: u8,
+    pub y: u8,
+    /// The stack pointer. The stack is page 1.
+    pub s: u8,
+    /// All 16 bits, though the 6507 has pins for 13 of them.
+    pub pc: u16,
+    pub carry: bool,
+    pub zero: bool,
+    pub irq_off: bool,
+    pub decimal: bool,
+    pub overflow: bool,
+    pub negative: bool,
+}
+
+/// Where an operand is in memory.
+#[derive(Clone, Copy)]
+pub enum Mode {
+    Zp,
+    ZpX,
+    ZpY,
+    Abs,
+    AbsX,
+    AbsY,
+    IndX,
+    IndY,
+}
+
+/// Instructions that read one byte and change only registers.
+#[derive(Clone, Copy)]
+pub enum Read {
+    Ora,
+    And,
+    Eor,
+    Adc,
+    Sbc,
+    Cmp,
+    Cpx,
+    Cpy,
+    Bit,
+    Lda,
+    Ldx,
+    Ldy,
+}
+
+/// Which register STA, STX or STY stores.
+#[derive(Clone, Copy)]
+pub enum Reg {
+    RegA,
+    RegX,
+    RegY,
+}
+
+/// Instructions that read a byte, change it and write it back.
+#[derive(Clone, Copy)]
+pub enum Modify {
+    Asl,
+    Lsr,
+    Rol,
+    Ror,
+    Inc,
+    Dec,
+}
+
+/// One-byte instructions that touch only registers.
+#[derive(Clone, Copy)]
+pub enum Implied {
+    Clc,
+    Sec,
+    Cli,
+    Sei,
+    Clv,
+    Cld,
+    Sed,
+    Tax,
+    Tay,
+    Txa,
+    Tya,
+    Tsx,
+    Txs,
+    Inx,
+    Iny,
+    Dex,
+    Dey,
+    Nop,
+}
+
+/// What a branch tests.
+#[derive(Clone, Copy)]
+pub enum Cond {
+    Bpl,
+    Bmi,
+    Bvc,
+    Bvs,
+    Bcc,
+    Bcs,
+    Bne,
+    Beq,
+}
+
+/// An instruction, without its operand bytes.
+#[derive(Clone, Copy)]
+pub enum Instr {
+    ReadImm(Read),
+    ReadMem(Read, Mode),
+    Store(Reg, Mode),
+    ModifyMem(Modify, Mode),
+    ModifyA(Modify),
+    OneByte(Implied),
+    Branch(Cond),
+    Pha,
+    Php,
+    Pla,
+    Plp,
+    Jmp,
+    JmpInd,
+    Jsr,
+    Rts,
+    Rti,
+    Brk,
+}

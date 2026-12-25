@@ -1,0 +1,346 @@
+//! One instruction: the bus accesses, in the chip's order, and the cycle count.
+use crate::ops;
+use crate::{decode, Bus, Cond, Cpu, Implied, Instr, Mode, Modify, Read, Reg};
+
+fn word(l: u8, h: u8) -> u16
+    ensures { result ≡ specs.word l h }
+{
+    ((h as u16) << 8) | (l as u16)
+}
+
+fn low(w: u16) -> u8
+    ensures { result ≡ specs.low w }
+{
+    (w & 0xFF) as u8
+}
+
+fn high(w: u16) -> u8
+    ensures { result ≡ specs.high w }
+{
+    (w >> 8) as u8
+}
+
+fn stack(s: u8) -> u16
+    ensures { result ≡ specs.stack s }
+{
+    0x100 + s as u16
+}
+
+fn bytes(mode: Mode) -> u16
+    ensures { result ≡ specs.bytes mode }
+{
+    match mode {
+        Mode::Abs => 3,
+        Mode::AbsX => 3,
+        Mode::AbsY => 3,
+        _ => 2,
+    }
+}
+
+/// The two operand bytes as an address. Two cycles.
+fn absolute<B: Bus>(cpu: &Cpu, bus: &mut B) -> u16
+    ensures { specs.absolute (specs.bus B B-Bus.value B-Bus.after_read B-Bus.after_write) cpu.now bus.old ≡ specs.found result bus.new 2 }
+{
+    let l = bus.read(cpu.pc.wrapping_add(1));
+    let h = bus.read(cpu.pc.wrapping_add(2));
+    word(l, h)
+}
+
+/// Adds an index, with the extra read when the sum leaves the page or `writes` is set.
+fn indexed<B: Bus>(bus: &mut B, writes: bool, base: u16, index: u8) -> (u16, u8)
+    ensures { specs.indexed (specs.bus B B-Bus.value B-Bus.after_read B-Bus.after_write) writes base index bus.old ≡ specs.found result.0 bus.new result.1 }
+{
+    let addr = base.wrapping_add(index as u16);
+    if writes || high(addr) != high(base) {
+        let _ = bus.read(word(low(addr), high(base)));
+        (addr, 1)
+    } else {
+        (addr, 0)
+    }
+}
+
+fn zero_page_indexed<B: Bus>(cpu: &Cpu, bus: &mut B, index: u8) -> u16
+    ensures { specs.zero_page_indexed (specs.bus B B-Bus.value B-Bus.after_read B-Bus.after_write) index cpu.now bus.old ≡ specs.found result bus.new 2 }
+{
+    let base = bus.read(cpu.pc.wrapping_add(1));
+    let _ = bus.read(base as u16);
+    base.wrapping_add(index) as u16
+}
+
+/// The operand's address and the cycles spent finding it.
+fn find<B: Bus>(cpu: &Cpu, bus: &mut B, mode: Mode, writes: bool) -> (u16, u8)
+    ensures { specs.find (specs.bus B B-Bus.value B-Bus.after_read B-Bus.after_write) writes mode cpu.now bus.old ≡ specs.found result.0 bus.new result.1 }
+{
+    match mode {
+        Mode::Zp => (bus.read(cpu.pc.wrapping_add(1)) as u16, 1),
+        Mode::ZpX => (zero_page_indexed(cpu, bus, cpu.x), 2),
+        Mode::ZpY => (zero_page_indexed(cpu, bus, cpu.y), 2),
+        Mode::Abs => (absolute(cpu, bus), 2),
+        Mode::AbsX => {
+            let base = absolute(cpu, bus);
+            let (addr, extra) = indexed(bus, writes, base, cpu.x);
+            (addr, 2 + extra)
+        }
+        Mode::AbsY => {
+            let base = absolute(cpu, bus);
+            let (addr, extra) = indexed(bus, writes, base, cpu.y);
+            (addr, 2 + extra)
+        }
+        Mode::IndX => {
+            let at = zero_page_indexed(cpu, bus, cpu.x);
+            let l = bus.read(at);
+            let h = bus.read((low(at)).wrapping_add(1) as u16);
+            (word(l, h), 4)
+        }
+        Mode::IndY => {
+            let at = bus.read(cpu.pc.wrapping_add(1));
+            let l = bus.read(at as u16);
+            let h = bus.read(at.wrapping_add(1) as u16);
+            let (addr, extra) = indexed(bus, writes, word(l, h), cpu.y);
+            (addr, 3 + extra)
+        }
+    }
+}
+
+fn read_imm<B: Bus>(cpu: &mut Cpu, bus: &mut B, op: Read) -> u8
+    ensures { specs.exec (specs.bus B B-Bus.value B-Bus.after_read B-Bus.after_write) (types.ReadImm op) cpu.old bus.old ≡ specs.after cpu.new bus.new result }
+{
+    let m = bus.read(cpu.pc.wrapping_add(1));
+    ops::alu(cpu, op, m);
+    cpu.pc = cpu.pc.wrapping_add(2);
+    2
+}
+
+fn read_mem<B: Bus>(cpu: &mut Cpu, bus: &mut B, op: Read, mode: Mode) -> u8
+    ensures { specs.exec (specs.bus B B-Bus.value B-Bus.after_read B-Bus.after_write) (types.ReadMem op mode) cpu.old bus.old ≡ specs.after cpu.new bus.new result }
+{
+    let (addr, cycles) = find(cpu, bus, mode, false);
+    let m = bus.read(addr);
+    ops::alu(cpu, op, m);
+    cpu.pc = cpu.pc.wrapping_add(bytes(mode));
+    2 + cycles
+}
+
+fn store<B: Bus>(cpu: &mut Cpu, bus: &mut B, reg: Reg, mode: Mode) -> u8
+    ensures { specs.exec (specs.bus B B-Bus.value B-Bus.after_read B-Bus.after_write) (types.Store reg mode) cpu.old bus.old ≡ specs.after cpu.new bus.new result }
+{
+    let (addr, cycles) = find(cpu, bus, mode, true);
+    bus.write(addr, ops::register(cpu, reg));
+    cpu.pc = cpu.pc.wrapping_add(bytes(mode));
+    2 + cycles
+}
+
+fn modify_mem<B: Bus>(cpu: &mut Cpu, bus: &mut B, op: Modify, mode: Mode) -> u8
+    ensures { specs.exec (specs.bus B B-Bus.value B-Bus.after_read B-Bus.after_write) (types.ModifyMem op mode) cpu.old bus.old ≡ specs.after cpu.new bus.new result }
+{
+    let (addr, cycles) = find(cpu, bus, mode, true);
+    let old = bus.read(addr);
+    bus.write(addr, old);
+    let new = ops::modify(cpu, op, old);
+    bus.write(addr, new);
+    cpu.pc = cpu.pc.wrapping_add(bytes(mode));
+    4 + cycles
+}
+
+fn modify_a<B: Bus>(cpu: &mut Cpu, bus: &mut B, op: Modify) -> u8
+    ensures { specs.exec (specs.bus B B-Bus.value B-Bus.after_read B-Bus.after_write) (types.ModifyA op) cpu.old bus.old ≡ specs.after cpu.new bus.new result }
+{
+    let _ = bus.read(cpu.pc.wrapping_add(1));
+    cpu.a = ops::modify(cpu, op, cpu.a);
+    cpu.pc = cpu.pc.wrapping_add(1);
+    2
+}
+
+fn one_byte<B: Bus>(cpu: &mut Cpu, bus: &mut B, op: Implied) -> u8
+    ensures { specs.exec (specs.bus B B-Bus.value B-Bus.after_read B-Bus.after_write) (types.OneByte op) cpu.old bus.old ≡ specs.after cpu.new bus.new result }
+{
+    let _ = bus.read(cpu.pc.wrapping_add(1));
+    ops::implied(cpu, op);
+    cpu.pc = cpu.pc.wrapping_add(1);
+    2
+}
+
+/// Where a branch at `from` goes for a signed distance.
+fn target(from: u16, distance: u8) -> u16
+    ensures { result ≡ specs.target from distance }
+{
+    let to = from.wrapping_add(distance as u16);
+    if distance >= 0x80 { to.wrapping_sub(0x100) } else { to }
+}
+
+fn branch<B: Bus>(cpu: &mut Cpu, bus: &mut B, test: Cond) -> u8
+    ensures { specs.exec (specs.bus B B-Bus.value B-Bus.after_read B-Bus.after_write) (types.Branch test) cpu.old bus.old ≡ specs.after cpu.new bus.new result }
+{
+    let distance = bus.read(cpu.pc.wrapping_add(1));
+    let next = cpu.pc.wrapping_add(2);
+    if !ops::taken(cpu, test) {
+        cpu.pc = next;
+        return 2;
+    }
+    let to = target(next, distance);
+    cpu.pc = to;
+    let _ = bus.read(next);
+    if high(to) == high(next) {
+        return 3;
+    }
+    let _ = bus.read(word(low(to), high(next)));
+    4
+}
+
+fn pha<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> u8
+    ensures { specs.exec (specs.bus B B-Bus.value B-Bus.after_read B-Bus.after_write) types.Pha cpu.old bus.old ≡ specs.after cpu.new bus.new result }
+{
+    let _ = bus.read(cpu.pc.wrapping_add(1));
+    bus.write(stack(cpu.s), cpu.a);
+    cpu.s = cpu.s.wrapping_sub(1);
+    cpu.pc = cpu.pc.wrapping_add(1);
+    3
+}
+
+fn php<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> u8
+    ensures { specs.exec (specs.bus B B-Bus.value B-Bus.after_read B-Bus.after_write) types.Php cpu.old bus.old ≡ specs.after cpu.new bus.new result }
+{
+    let _ = bus.read(cpu.pc.wrapping_add(1));
+    bus.write(stack(cpu.s), ops::status(cpu));
+    cpu.s = cpu.s.wrapping_sub(1);
+    cpu.pc = cpu.pc.wrapping_add(1);
+    3
+}
+
+fn pla<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> u8
+    ensures { specs.exec (specs.bus B B-Bus.value B-Bus.after_read B-Bus.after_write) types.Pla cpu.old bus.old ≡ specs.after cpu.new bus.new result }
+{
+    let _ = bus.read(cpu.pc.wrapping_add(1));
+    let _ = bus.read(stack(cpu.s));
+    cpu.s = cpu.s.wrapping_add(1);
+    let v = bus.read(stack(cpu.s));
+    cpu.a = v;
+    cpu.zero = v == 0;
+    cpu.negative = v >= 0x80;
+    cpu.pc = cpu.pc.wrapping_add(1);
+    4
+}
+
+fn plp<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> u8
+    ensures { specs.exec (specs.bus B B-Bus.value B-Bus.after_read B-Bus.after_write) types.Plp cpu.old bus.old ≡ specs.after cpu.new bus.new result }
+{
+    let _ = bus.read(cpu.pc.wrapping_add(1));
+    let _ = bus.read(stack(cpu.s));
+    cpu.s = cpu.s.wrapping_add(1);
+    let p = bus.read(stack(cpu.s));
+    ops::with_status(cpu, p);
+    cpu.pc = cpu.pc.wrapping_add(1);
+    4
+}
+
+fn jmp<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> u8
+    ensures { specs.exec (specs.bus B B-Bus.value B-Bus.after_read B-Bus.after_write) types.Jmp cpu.old bus.old ≡ specs.after cpu.new bus.new result }
+{
+    cpu.pc = absolute(cpu, bus);
+    3
+}
+
+fn jmp_ind<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> u8
+    ensures { specs.exec (specs.bus B B-Bus.value B-Bus.after_read B-Bus.after_write) types.JmpInd cpu.old bus.old ≡ specs.after cpu.new bus.new result }
+{
+    let at = absolute(cpu, bus);
+    let l = bus.read(at);
+    let h = bus.read(word(low(at).wrapping_add(1), high(at)));
+    cpu.pc = word(l, h);
+    5
+}
+
+fn jsr<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> u8
+    ensures { specs.exec (specs.bus B B-Bus.value B-Bus.after_read B-Bus.after_write) types.Jsr cpu.old bus.old ≡ specs.after cpu.new bus.new result }
+{
+    let last = cpu.pc.wrapping_add(2);
+    let l = bus.read(cpu.pc.wrapping_add(1));
+    let _ = bus.read(stack(cpu.s));
+    bus.write(stack(cpu.s), high(last));
+    bus.write(stack(cpu.s.wrapping_sub(1)), low(last));
+    let h = bus.read(last);
+    cpu.s = cpu.s.wrapping_sub(2);
+    cpu.pc = word(l, h);
+    6
+}
+
+fn rts<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> u8
+    ensures { specs.exec (specs.bus B B-Bus.value B-Bus.after_read B-Bus.after_write) types.Rts cpu.old bus.old ≡ specs.after cpu.new bus.new result }
+{
+    let _ = bus.read(cpu.pc.wrapping_add(1));
+    let _ = bus.read(stack(cpu.s));
+    let l = bus.read(stack(cpu.s.wrapping_add(1)));
+    let h = bus.read(stack(cpu.s.wrapping_add(2)));
+    let back = word(l, h);
+    let _ = bus.read(back);
+    cpu.s = cpu.s.wrapping_add(2);
+    cpu.pc = back.wrapping_add(1);
+    6
+}
+
+fn rti<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> u8
+    ensures { specs.exec (specs.bus B B-Bus.value B-Bus.after_read B-Bus.after_write) types.Rti cpu.old bus.old ≡ specs.after cpu.new bus.new result }
+{
+    let _ = bus.read(cpu.pc.wrapping_add(1));
+    let _ = bus.read(stack(cpu.s));
+    let p = bus.read(stack(cpu.s.wrapping_add(1)));
+    let l = bus.read(stack(cpu.s.wrapping_add(2)));
+    let h = bus.read(stack(cpu.s.wrapping_add(3)));
+    ops::with_status(cpu, p);
+    cpu.s = cpu.s.wrapping_add(3);
+    cpu.pc = word(l, h);
+    6
+}
+
+fn brk<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> u8
+    ensures { specs.exec (specs.bus B B-Bus.value B-Bus.after_read B-Bus.after_write) types.Brk cpu.old bus.old ≡ specs.after cpu.new bus.new result }
+{
+    let back = cpu.pc.wrapping_add(2);
+    let _ = bus.read(cpu.pc.wrapping_add(1));
+    bus.write(stack(cpu.s), high(back));
+    bus.write(stack(cpu.s.wrapping_sub(1)), low(back));
+    bus.write(stack(cpu.s.wrapping_sub(2)), ops::status(cpu));
+    let l = bus.read(0xFFFE);
+    let h = bus.read(0xFFFF);
+    cpu.s = cpu.s.wrapping_sub(3);
+    cpu.irq_off = true;
+    cpu.pc = word(l, h);
+    7
+}
+
+/// Runs an instruction whose opcode has been read. Returns its cycles, that read included.
+pub fn exec<B: Bus>(cpu: &mut Cpu, bus: &mut B, instr: Instr) -> u8
+    ensures { specs.exec (specs.bus B B-Bus.value B-Bus.after_read B-Bus.after_write) instr cpu.old bus.old ≡ specs.after cpu.new bus.new result }
+{
+    match instr {
+        Instr::ReadImm(op) => return read_imm(cpu, bus, op),
+        Instr::ReadMem(op, mode) => return read_mem(cpu, bus, op, mode),
+        Instr::Store(reg, mode) => return store(cpu, bus, reg, mode),
+        Instr::ModifyMem(op, mode) => return modify_mem(cpu, bus, op, mode),
+        Instr::ModifyA(op) => return modify_a(cpu, bus, op),
+        Instr::OneByte(op) => return one_byte(cpu, bus, op),
+        Instr::Branch(test) => return branch(cpu, bus, test),
+        Instr::Pha => return pha(cpu, bus),
+        Instr::Php => return php(cpu, bus),
+        Instr::Pla => return pla(cpu, bus),
+        Instr::Plp => return plp(cpu, bus),
+        Instr::Jmp => return jmp(cpu, bus),
+        Instr::JmpInd => return jmp_ind(cpu, bus),
+        Instr::Jsr => return jsr(cpu, bus),
+        Instr::Rts => return rts(cpu, bus),
+        Instr::Rti => return rti(cpu, bus),
+        Instr::Brk => return brk(cpu, bus),
+    }
+}
+
+/// Runs the instruction at `cpu.pc`. Returns the cycles it took, or `None` for an
+/// undocumented opcode, which is read and not run.
+pub fn step<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> Option<u8>
+    ensures { (cpu.new, bus.new, result) ≡ specs.step B (specs.bus B B-Bus.value B-Bus.after_read B-Bus.after_write) cpu.old bus.old }
+{
+    let opcode = bus.read(cpu.pc);
+    match decode(opcode) {
+        Some(instr) => Some(exec(cpu, bus, instr)),
+        None => None,
+    }
+}

@@ -1,0 +1,60 @@
+-- Power-on leads to the first picture, for a cartridge whose run from the reset vector stays
+-- in a closed set of states.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, cond, eqb, false, inl, inr, length, not, refl, true, ℕ, ⊤,
+    ◌%◌, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_or, get_or-replicate, length-replicate, replicate
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.cpu.types use Cpu
+from Rattle.dragster.types use
+    lift-Cell as Cell, Kept, Byte, Lost, lift-State as State, Boot, Draw, frame-Game as Game
+from Rattle.dragster.specs.Atari use Atari
+from Rattle.dragster.specs.Bound use At, Boots, TOP, Wired, machine, ran, vector
+from Rattle.dragster.specs.Frame use byte, car, power_on, view
+from Rattle.dragster.specs.Abstract use
+    Agrees, BootGood, Closed, Fits, Good, Holds, Keeps, Under, blank, viewed
+from Rattle.dragster.crate.proofs.Sound use Meets
+from Rattle.dragster.crate.proofs.Walk use under-meets, walk
+
+-- `view` reads 34 bytes, each cut to a byte.
+pub view-same : (first second : ℕ → ℕ)
+  → ((j : ℕ) → j < 128 → viewed j ≡ true → first j % 256 ≡ second j % 256) → view first ≡ view second
+view-same first second same =
+  grind_qf only
+    ( same 0x00 omega refl, same 0x01 omega refl, same 0x02 omega refl, same 0x0D omega refl, same 0x30 omega refl
+    , same 0x39 omega refl
+    , same 0x28 omega refl, same 0x2B omega refl, same 0x33 omega refl, same 0x35 omega refl, same 0x37 omega refl
+    , same 0x3A omega refl, same 0x40 omega refl, same 0x42 omega refl, same 0x4A omega refl, same 0x4C omega refl
+    , same 0x4E omega refl, same 0x52 omega refl, same 0x54 omega refl, same 0x56 omega refl
+    , same 0x29 omega refl, same 0x2C omega refl, same 0x34 omega refl, same 0x36 omega refl, same 0x38 omega refl
+    , same 0x3B omega refl, same 0x41 omega refl, same 0x43 omega refl, same 0x4B omega refl, same 0x4D omega refl
+    , same 0x4F omega refl, same 0x53 omega refl, same 0x55 omega refl, same 0x57 omega refl )
+
+pub boot-exit : (before : ℕ → ℕ) (t : State) (c : Cpu) (b : Atari) → BootGood t → t.pc ≡ TOP → Meets before t c b
+  → At c b × (view b.ram ≡ power_on)
+boot-exit before t c b good at m =
+  let h = m.0 in
+  let keeps = m.1 in
+  let bytes = good.2.0 in
+  let known : (j : ℕ) → j < 128 → b.ram j % 256 ≡ get_or bytes j 0 =
+    λ j lt. subst (λ cell. Agrees cell (before j) (b.ram j)) (good.2.1 j lt) (keeps.1 j lt) in
+  ( ( h.0 ∙ at, subst (λ o. Fits o c.s) good.0 h.4, subst (λ o. Fits o c.decimal) good.1 h.7, h.10, h.11, h.12
+    , omega only (known 15 omega, good.2.3) )
+  , view-same b.ram (λ k. get_or bytes k 0) (λ j lt read. omega only (known j lt)) ∙ good.2.2 )
+
+pub boots-from : (rom : List ℕ) (seen : List State) (s0 : State) → vector rom ≢ TOP → get_elem? seen 0 ≡ Some s0
+  → Under (blank (vector rom)) s0 → Closed rom seen TOP TOP (Good Boot) → Boots rom
+boots-from rom seen s0 away member un closed world ram0 c0 at wired n =
+  let b0 : Atari = record { ram = ram0; heard = 0 } in
+  let m0 : Meets ram0 (blank (vector rom)) c0 b0 =
+    ( (at, tt, tt, tt, tt, tt, tt, tt, tt, tt, wired.0, wired.1, wired.2, wired.3)
+    , ( length-replicate 128 Kept
+      , λ j lt. subst (λ cell. Agrees cell (ram0 j) (ram0 j)) (sym (get_or-replicate Kept Lost 128 lt)) refl ) ) in
+  let m : Meets ram0 s0 c0 b0 = under-meets ram0 (blank (vector rom)) s0 c0 b0 un m0 in
+  elim (walk rom world ram0 seen TOP TOP (Good Boot) closed c0 b0 0 s0 member m (λ e. away (sym un.0 ∙ e)) n) [
+    inl inside ↦ inl (inside.0, inside.1, inside.2)
+  | inr out ↦
+      inr ( out.0, out.1, out.2, out.3, out.4
+          , boot-exit ram0 out.5.0 (ran rom world out.0 c0 b0).0 (ran rom world out.0 c0 b0).1 out.5.1 out.5.2 out.5.3 )
+  ]

@@ -1,0 +1,897 @@
+-- The step on partly known states covers the processor's step on the console, whatever
+-- `world` is: if the machine is as a state says, then after one instruction it is as one of
+-- the state's successors says, and the instruction was one that the processor's spec has.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, bit_and, bit_or, bit_xor, cond, eqb, false, inl, inr, leb, length, not, refl, true,
+    ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌||◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bits use bit_and-le_left, bit_or-lt-two-pow, bit_xor-lt-two-pow
+from native.List use elements, get_or, get_or-set-ne, get_or-set_same, lengths, set
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.cpu.types use
+    Cpu, Instr, ReadImm, ReadMem, Store, ModifyMem, ModifyA, OneByte, Branch, Pha, Php, Pla, Plp, Jmp, JmpInd, Jsr,
+    Rts, Rti, Brk, Mode, Zp, ZpX, ZpY, Abs, AbsX, AbsY, IndX, IndY,
+    Read, Ora, And, Eor, Adc, Sbc, Cmp, Cpx, Cpy, Bit, Lda, Ldx, Ldy,
+    Reg, RegA, RegX, RegY, Modify, Asl, Lsr, Rol, Ror, Inc, Dec,
+    Implied, Clc, Sec, Cli, Sei, Clv, Cld, Sed, Tax, Tay, Txa, Tya, Tsx, Txs, Inx, Iny, Dex, Dey, Nop,
+    Cond, Bpl, Bmi, Bvc, Bvs, Bcc, Bcs, Bne, Beq
+from Rattle.cpu.specs.Decode use decode
+from Rattle.cpu.specs.Ops use
+    adc_binary, adc_decimal, alu, bit, changed, compare, implied, modify, pushed_out, register, sbc_binary, sbc_decimal,
+    set_nz, taken
+from Rattle.cpu.specs.Step use
+    After, Bus, Found, absolute, after, ahead, bytes, exec, find, found, high, indexed, jump, low, stack, step, target, word,
+    zero_page_indexed
+from Rattle.dragster.types use
+    lift-Cell as Cell, Kept, Byte, Lost, lift-State as State, lift-Next as Next, Stuck, One, Two
+from Rattle.dragster.specs.Atari use Atari, atari, in_ram, in_rom, written
+from Rattle.dragster.specs.Bound use machine
+from Rattle.dragster.specs.Abstract use
+    Agrees, Fits, Holds, Keeps, a_add, a_alu, a_changed, a_compare, a_exec, a_find, a_implied, a_modify, a_of,
+    a_pushed_out, a_register, a_set_nz, a_step, a_sum, a_taken, added, cpu_of, as_cell, carry_of, cell_value, down, is_negative,
+    is_zero, negative_of, next_in_page, on, on1, on2, operand, overflow_of, peek, to, turned, up, within, write, zero_of
+
+-- ---- Unknown values
+
+pub fits-on1 : {A B : Type 0} (f : A → B) (o : Option A) (a : A) → Fits o a → Fits (on1 f o) (f a)
+fits-on1 f None a fit = tt
+fits-on1 f (Some k) a fit = ap f fit
+
+pub fits-on2 : {A B C : Type 0} (f : A → B → C) (o : Option A) (p : Option B) (a : A) (b : B)
+  → Fits o a → Fits p b → Fits (on2 f o p) (f a b)
+fits-on2 f None p a b fit_a fit_b = tt
+fits-on2 f (Some k) None a b fit_a fit_b = tt
+fits-on2 f (Some k) (Some l) a b fit_a fit_b = ap (λ v. f v b) fit_a ∙ ap (f k) fit_b
+
+-- ---- Memory
+
+-- A read changes no byte of RAM.
+pub calm : (rom : List ℕ) (world : ℕ → ℕ) (b : Atari) (addr : ℕ)
+  → ((machine rom world).after_read b addr).ram ≡ b.ram
+calm rom world b addr = grind_qf
+
+cell-fits : (cell : Cell) (before now : ℕ) → Agrees cell before now → Fits (cell_value cell) (now % 256)
+cell-fits Kept before now agrees = tt
+cell-fits (Byte v) before now agrees = agrees
+cell-fits Lost before now agrees = tt
+
+pick : (p q : Bool) (x : ℕ) (y : Option ℕ) (z w : ℕ) → Fits y z
+  → Fits (cond p (Some x) (cond q y None)) (cond p x (cond q z w))
+pick true q x y z w fit = refl
+pick false true x y z w fit = fit
+pick false false x y z w fit = tt
+
+-- A byte that is known is the byte that a read returns.
+pub peek-sound : (rom : List ℕ) (world before : ℕ → ℕ) (s : State) (b : Atari) → Keeps before s b.ram
+  → (at : Option ℕ) (addr : ℕ) → Fits at addr → Fits (peek rom s at) ((machine rom world).value b addr)
+peek-sound rom world before s b keeps None addr fit = tt
+peek-sound rom world before s b keeps (Some k) addr fit =
+  subst (λ a. Fits (peek rom s (Some k)) ((machine rom world).value b a)) (sym fit)
+    (pick (in_rom (k % 8192)) (in_ram (k % 8192)) (get_or rom (k % 8192 % 2048) 0 % 256)
+      (cell_value (get_or s.ram (k % 8192 % 128) Lost)) (b.ram (k % 8192 % 128) % 256) (world b.heard % 256)
+      (cell-fits (get_or s.ram (k % 8192 % 128) Lost) (before (k % 8192 % 128)) (b.ram (k % 8192 % 128))
+        (keeps.1 (k % 8192 % 128) omega)))
+
+as-cell-agrees : (mv : Option ℕ) (before v : ℕ) → v < 256 → Fits mv v → Agrees (as_cell mv) before v
+as-cell-agrees None before v small fit = tt
+as-cell-agrees (Some k) before v small fit = omega only (small, fit)
+
+stored : (p : Bool) (before : ℕ → ℕ) (s : State) (b : Atari) → Keeps before s b.ram
+  → (i v : ℕ) (mv : Option ℕ) → i < 128 → v < 256 → Fits mv v
+  → Keeps before (cond p (record s { ram = set s.ram i (as_cell mv) }) s) (cond p (record b { ram = written b.ram i v }) b).ram
+stored false before s b keeps i v mv inside small fit = keeps
+stored true before s b keeps i v mv inside small fit =
+  ( grind (lengths, keeps.0)
+  , λ j lt.
+      let cases : (j ≡ i) ⊎ ((j < i) ⊎ (i < j)) = omega in
+      elim cases [
+        inl same ↦
+          let cell : get_or (set s.ram i (as_cell mv)) j Lost ≡ as_cell mv =
+            grind (get_or-set_same s.ram i (as_cell mv) Lost (omega only (keeps.0, inside)), same) in
+          let now : written b.ram i v j ≡ v = grind_qf only same in
+          subst (λ w. Agrees (get_or (set s.ram i (as_cell mv)) j Lost) (before j) w) (sym now)
+            (subst (λ c. Agrees c (before j) v) (sym cell) (as-cell-agrees mv (before j) v small fit))
+      | inr apart ↦
+          let cell : get_or (set s.ram i (as_cell mv)) j Lost ≡ get_or s.ram j Lost =
+            get_or-set-ne s.ram i j (as_cell mv) Lost (λ e. absurd (omega only (e, apart))) in
+          let now : written b.ram i v j ≡ b.ram j = grind_qf only apart in
+          subst (λ w. Agrees (get_or (set s.ram i (as_cell mv)) j Lost) (before j) w) (sym now)
+            (subst (λ c. Agrees c (before j) (b.ram j)) (sym cell) (keeps.1 j lt))
+      ] )
+
+-- A write of a byte that fits changes the RAM as the state's write says.
+pub write-sound : (rom : List ℕ) (world before : ℕ → ℕ) (s : State) (b : Atari) → Keeps before s b.ram
+  → (addr v : ℕ) (mv : Option ℕ) → v < 256 → Fits mv v
+  → Keeps before (write s addr mv) ((machine rom world).after_write b addr v).ram
+write-sound rom world before s b keeps addr v mv small fit =
+  stored (in_ram (addr % 8192)) before s b keeps (addr % 8192 % 128) v mv omega small fit
+
+-- ---- Registers and flags
+
+fits-to : {A : Type 0} (o : Option A) (v w : A) → w ≡ v → Fits o v → Fits o w
+fits-to None v w same fit = tt
+fits-to (Some k) v w same fit = same ∙ fit
+
+set-a : (s : State) (c : Cpu) → Holds s c → (o : Option ℕ) (v : ℕ) → Fits o v → v < 256
+  → Holds (record s { a = o }) (record c { a = v })
+set-a s c h o v fit small = (h.0, fit, h.2, h.3, h.4, h.5, h.6, h.7, h.8, h.9, small, h.11, h.12, h.13)
+
+set-x : (s : State) (c : Cpu) → Holds s c → (o : Option ℕ) (v : ℕ) → Fits o v → v < 256
+  → Holds (record s { x = o }) (record c { x = v })
+set-x s c h o v fit small = (h.0, h.1, fit, h.3, h.4, h.5, h.6, h.7, h.8, h.9, h.10, small, h.12, h.13)
+
+set-y : (s : State) (c : Cpu) → Holds s c → (o : Option ℕ) (v : ℕ) → Fits o v → v < 256
+  → Holds (record s { y = o }) (record c { y = v })
+set-y s c h o v fit small = (h.0, h.1, h.2, fit, h.4, h.5, h.6, h.7, h.8, h.9, h.10, h.11, small, h.13)
+
+set-s : (s : State) (c : Cpu) → Holds s c → (o : Option ℕ) (v : ℕ) → Fits o v → v < 256
+  → Holds (record s { s = o }) (record c { s = v })
+set-s s c h o v fit small = (h.0, h.1, h.2, h.3, fit, h.5, h.6, h.7, h.8, h.9, h.10, h.11, h.12, small)
+
+set-carry : (s : State) (c : Cpu) → Holds s c → (o : Option Bool) (v : Bool) → Fits o v
+  → Holds (record s { carry = o }) (record c { carry = v })
+set-carry s c h o v fit = (h.0, h.1, h.2, h.3, h.4, fit, h.6, h.7, h.8, h.9, h.10, h.11, h.12, h.13)
+
+set-zero : (s : State) (c : Cpu) → Holds s c → (o : Option Bool) (v : Bool) → Fits o v
+  → Holds (record s { zero = o }) (record c { zero = v })
+set-zero s c h o v fit = (h.0, h.1, h.2, h.3, h.4, h.5, fit, h.7, h.8, h.9, h.10, h.11, h.12, h.13)
+
+set-decimal : (s : State) (c : Cpu) → Holds s c → (o : Option Bool) (v : Bool) → Fits o v
+  → Holds (record s { decimal = o }) (record c { decimal = v })
+set-decimal s c h o v fit = (h.0, h.1, h.2, h.3, h.4, h.5, h.6, fit, h.8, h.9, h.10, h.11, h.12, h.13)
+
+set-overflow : (s : State) (c : Cpu) → Holds s c → (o : Option Bool) (v : Bool) → Fits o v
+  → Holds (record s { overflow = o }) (record c { overflow = v })
+set-overflow s c h o v fit = (h.0, h.1, h.2, h.3, h.4, h.5, h.6, h.7, fit, h.9, h.10, h.11, h.12, h.13)
+
+set-negative : (s : State) (c : Cpu) → Holds s c → (o : Option Bool) (v : Bool) → Fits o v
+  → Holds (record s { negative = o }) (record c { negative = v })
+set-negative s c h o v fit = (h.0, h.1, h.2, h.3, h.4, h.5, h.6, h.7, h.8, fit, h.10, h.11, h.12, h.13)
+
+set-pc : (s : State) (c : Cpu) → Holds s c → (p q : ℕ) → q ≡ p → Holds (record s { pc = p }) (record c { pc = q })
+set-pc s c h p q same = (same, h.1, h.2, h.3, h.4, h.5, h.6, h.7, h.8, h.9, h.10, h.11, h.12, h.13)
+
+nz : (s : State) (c : Cpu) → Holds s c → (o : Option ℕ) (v : ℕ) → Fits o v → Holds (a_set_nz s o) (set_nz c v)
+nz s c h o v fit =
+  set-negative (record s { zero = on1 is_zero o }) (record c { zero = eqb v 0 })
+    (set-zero s c h (on1 is_zero o) (eqb v 0) (fits-on1 is_zero o v fit))
+    (on1 is_negative o) (leb 128 v) (fits-on1 is_negative o v fit)
+
+-- ---- Arithmetic
+
+compare-sound : (s : State) (c : Cpu) → Holds s c → (ro mo : Option ℕ) (r m : ℕ) → Fits ro r → Fits mo m
+  → Holds (a_compare s ro mo) (compare c r m)
+compare-sound s c h ro mo r m fr fm =
+  ( h.0, h.1, h.2, h.3, h.4, fits-on2 (λ r m. leb m r) ro mo r m fr fm, fits-on2 (λ r m. eqb r m) ro mo r m fr fm, h.7, h.8
+  , fits-on2 (λ r m. leb 128 ((r + 256 - m) % 256)) ro mo r m fr fm, h.10, h.11, h.12, h.13 )
+
+sum-fits : {A : Type 0} (f : Cpu → A) (op : Read) (oa om : Option ℕ) (oc od : Option Bool) (a m : ℕ) (carry decimal : Bool)
+  → Fits oa a → Fits om m → Fits oc carry → Fits od decimal
+  → Fits (on1 f (a_sum op oa om oc od)) (f (added op a m carry decimal))
+sum-fits f op None om oc od a m carry decimal fa fm fc fd = tt
+sum-fits f op (Some a1) None oc od a m carry decimal fa fm fc fd = tt
+sum-fits f op (Some a1) (Some m1) None od a m carry decimal fa fm fc fd = tt
+sum-fits f op (Some a1) (Some m1) (Some c1) None a m carry decimal fa fm fc fd = tt
+sum-fits f op (Some a1) (Some m1) (Some c1) (Some d1) a m carry decimal fa fm fc fd =
+  ap (λ v. f (added op v m carry decimal)) fa ∙ ap (λ v. f (added op a1 v carry decimal)) fm
+    ∙ ap (λ v. f (added op a1 m1 v decimal)) fc ∙ ap (λ v. f (added op a1 m1 c1 v)) fd
+
+-- ADC and SBC change A and four flags, from A, the byte, C and D only.
+abbrev Like : Cpu → Cpu → Cpu → Type 0
+Like c r t =
+  (r.pc ≡ c.pc) × (r.x ≡ c.x) × (r.y ≡ c.y) × (r.s ≡ c.s) × (r.decimal ≡ c.decimal) × (r.a < 256)
+  × (r.a ≡ t.a) × (r.carry ≡ t.carry) × (r.zero ≡ t.zero) × (r.overflow ≡ t.overflow) × (r.negative ≡ t.negative)
+
+both : (c : Cpu) (d : Bool) (x y x' y' : Cpu) → Like c x x' → Like c y y' → Like c (cond d x y) (cond d x' y')
+both c true x y x' y' first second = first
+both c false x y x' y' first second = second
+
+summed : (op : Read) (s : State) (c r : Cpu) → Holds s c → (mo : Option ℕ) (m : ℕ) → Fits mo m
+  → Like c r (added op c.a m c.carry c.decimal) → Holds (a_add op s mo) r
+summed op s c r h mo m fit like =
+  ( like.0 ∙ h.0
+  , fits-to (on1 a_of (a_sum op s.a mo s.carry s.decimal)) (a_of (added op c.a m c.carry c.decimal)) r.a like.6
+      (sum-fits a_of op s.a mo s.carry s.decimal c.a m c.carry c.decimal h.1 fit h.5 h.7)
+  , fits-to s.x c.x r.x like.1 h.2, fits-to s.y c.y r.y like.2 h.3, fits-to s.s c.s r.s like.3 h.4
+  , fits-to (on1 carry_of (a_sum op s.a mo s.carry s.decimal)) (carry_of (added op c.a m c.carry c.decimal)) r.carry like.7
+      (sum-fits carry_of op s.a mo s.carry s.decimal c.a m c.carry c.decimal h.1 fit h.5 h.7)
+  , fits-to (on1 zero_of (a_sum op s.a mo s.carry s.decimal)) (zero_of (added op c.a m c.carry c.decimal)) r.zero like.8
+      (sum-fits zero_of op s.a mo s.carry s.decimal c.a m c.carry c.decimal h.1 fit h.5 h.7)
+  , fits-to s.decimal c.decimal r.decimal like.4 h.7
+  , fits-to (on1 overflow_of (a_sum op s.a mo s.carry s.decimal)) (overflow_of (added op c.a m c.carry c.decimal)) r.overflow
+      like.9 (sum-fits overflow_of op s.a mo s.carry s.decimal c.a m c.carry c.decimal h.1 fit h.5 h.7)
+  , fits-to (on1 negative_of (a_sum op s.a mo s.carry s.decimal)) (negative_of (added op c.a m c.carry c.decimal)) r.negative
+      like.10 (sum-fits negative_of op s.a mo s.carry s.decimal c.a m c.carry c.decimal h.1 fit h.5 h.7)
+  , like.5, omega only (like.1, h.11), omega only (like.2, h.12), omega only (like.3, h.13) )
+
+-- What an instruction that reads a byte does to the registers.
+pub alu-sound : (op : Read) (s : State) (c : Cpu) → Holds s c → (mo : Option ℕ) (m : ℕ) → Fits mo m → m < 256
+  → Holds (a_alu op s mo) (alu op c m)
+alu-sound Ora s c h mo m fit small =
+  nz (record s { a = on2 bit_or s.a mo }) (record c { a = bit_or c.a m })
+    (set-a s c h (on2 bit_or s.a mo) (bit_or c.a m) (fits-on2 bit_or s.a mo c.a m h.1 fit)
+      (bit_or-lt-two-pow 8 c.a m h.10 small))
+    (on2 bit_or s.a mo) (bit_or c.a m) (fits-on2 bit_or s.a mo c.a m h.1 fit)
+alu-sound And s c h mo m fit small =
+  nz (record s { a = on2 bit_and s.a mo }) (record c { a = bit_and c.a m })
+    (set-a s c h (on2 bit_and s.a mo) (bit_and c.a m) (fits-on2 bit_and s.a mo c.a m h.1 fit)
+      (omega only (h.10, bit_and-le_left c.a m)))
+    (on2 bit_and s.a mo) (bit_and c.a m) (fits-on2 bit_and s.a mo c.a m h.1 fit)
+alu-sound Eor s c h mo m fit small =
+  nz (record s { a = on2 bit_xor s.a mo }) (record c { a = bit_xor c.a m })
+    (set-a s c h (on2 bit_xor s.a mo) (bit_xor c.a m) (fits-on2 bit_xor s.a mo c.a m h.1 fit)
+      (bit_xor-lt-two-pow 8 c.a m h.10 small))
+    (on2 bit_xor s.a mo) (bit_xor c.a m) (fits-on2 bit_xor s.a mo c.a m h.1 fit)
+alu-sound Adc s c h mo m fit small =
+  summed Adc s c (alu Adc c m) h mo m fit
+    (both c c.decimal (adc_decimal c m) (adc_binary c m) (adc_decimal (cpu_of c.a c.carry c.decimal) m)
+      (adc_binary (cpu_of c.a c.carry c.decimal) m)
+      (refl, refl, refl, refl, refl, omega, refl, refl, refl, refl, refl)
+      (refl, refl, refl, refl, refl, omega, refl, refl, refl, refl, refl))
+alu-sound Sbc s c h mo m fit small =
+  summed Sbc s c (alu Sbc c m) h mo m fit
+    (both c c.decimal (sbc_decimal c m) (sbc_binary c m) (sbc_decimal (cpu_of c.a c.carry c.decimal) m)
+      (sbc_binary (cpu_of c.a c.carry c.decimal) m)
+      (refl, refl, refl, refl, refl, omega, refl, refl, refl, refl, refl)
+      (refl, refl, refl, refl, refl, omega, refl, refl, refl, refl, refl))
+alu-sound Cmp s c h mo m fit small = compare-sound s c h s.a mo c.a m h.1 fit
+alu-sound Cpx s c h mo m fit small = compare-sound s c h s.x mo c.x m h.2 fit
+alu-sound Cpy s c h mo m fit small = compare-sound s c h s.y mo c.y m h.3 fit
+alu-sound Bit s c h mo m fit small =
+  ( h.0, h.1, h.2, h.3, h.4, h.5, fits-on2 (λ a m. eqb (bit_and a m) 0) s.a mo c.a m h.1 fit, h.7
+  , fits-on1 (bit 64) mo m fit, fits-on1 (bit 128) mo m fit, h.10, h.11, h.12, h.13 )
+alu-sound Lda s c h mo m fit small =
+  nz (record s { a = mo }) (record c { a = m }) (set-a s c h mo m fit small) mo m fit
+alu-sound Ldx s c h mo m fit small =
+  nz (record s { x = mo }) (record c { x = m }) (set-x s c h mo m fit small) mo m fit
+alu-sound Ldy s c h mo m fit small =
+  nz (record s { y = mo }) (record c { y = m }) (set-y s c h mo m fit small) mo m fit
+
+-- ---- Shifts, INC and DEC
+
+ror-small : (carry : Bool) (m : ℕ) → m < 256 → m / 2 + cond carry 1 0 * 128 < 256
+ror-small true m small = omega
+ror-small false m small = omega
+
+changed-small : (op : Modify) (c : Cpu) (m : ℕ) → m < 256 → changed op c m < 256
+changed-small Asl c m small = omega
+changed-small Lsr c m small = omega
+changed-small Rol c m small = omega
+changed-small Ror c m small = ror-small c.carry m small
+changed-small Inc c m small = omega
+changed-small Dec c m small = omega
+
+changed-fits : (op : Modify) (s : State) (c : Cpu) → Holds s c → (mo : Option ℕ) (m : ℕ) → Fits mo m
+  → Fits (a_changed op s mo) (changed op c m)
+changed-fits Asl s c h mo m fit = fits-on1 (λ v. turned Asl v false) mo m fit
+changed-fits Lsr s c h mo m fit = fits-on1 (λ v. turned Lsr v false) mo m fit
+changed-fits Rol s c h mo m fit = fits-on2 (turned Rol) mo s.carry m c.carry fit h.5
+changed-fits Ror s c h mo m fit = fits-on2 (turned Ror) mo s.carry m c.carry fit h.5
+changed-fits Inc s c h mo m fit = fits-on1 (λ v. turned Inc v false) mo m fit
+changed-fits Dec s c h mo m fit = fits-on1 (λ v. turned Dec v false) mo m fit
+
+pushed-fits : (op : Modify) (s : State) (c : Cpu) → Holds s c → (mo : Option ℕ) (m : ℕ) → Fits mo m
+  → Fits (a_pushed_out op s mo) (pushed_out op c m)
+pushed-fits Asl s c h mo m fit = fits-on1 (leb 128) mo m fit
+pushed-fits Lsr s c h mo m fit = fits-on1 (bit 1) mo m fit
+pushed-fits Rol s c h mo m fit = fits-on1 (leb 128) mo m fit
+pushed-fits Ror s c h mo m fit = fits-on1 (bit 1) mo m fit
+pushed-fits Inc s c h mo m fit = h.5
+pushed-fits Dec s c h mo m fit = h.5
+
+pub modify-sound : (op : Modify) (s : State) (c : Cpu) → Holds s c → (mo : Option ℕ) (m : ℕ) → Fits mo m
+  → Holds (a_modify op s mo) (modify op c m)
+modify-sound op s c h mo m fit =
+  nz (record s { carry = a_pushed_out op s mo }) (record c { carry = pushed_out op c m })
+    (set-carry s c h (a_pushed_out op s mo) (pushed_out op c m) (pushed-fits op s c h mo m fit))
+    (a_changed op s mo) (changed op c m) (changed-fits op s c h mo m fit)
+
+-- ---- One-byte instructions, registers and branches
+
+pub implied-sound : (op : Implied) (s : State) (c : Cpu) → Holds s c → Holds (a_implied op s) (implied op c)
+implied-sound Clc s c h = set-carry s c h (Some false) false refl
+implied-sound Sec s c h = set-carry s c h (Some true) true refl
+implied-sound Cli s c h = h
+implied-sound Sei s c h = h
+implied-sound Clv s c h = set-overflow s c h (Some false) false refl
+implied-sound Cld s c h = set-decimal s c h (Some false) false refl
+implied-sound Sed s c h = set-decimal s c h (Some true) true refl
+implied-sound Tax s c h = nz (record s { x = s.a }) (record c { x = c.a }) (set-x s c h s.a c.a h.1 h.10) s.a c.a h.1
+implied-sound Tay s c h = nz (record s { y = s.a }) (record c { y = c.a }) (set-y s c h s.a c.a h.1 h.10) s.a c.a h.1
+implied-sound Txa s c h = nz (record s { a = s.x }) (record c { a = c.x }) (set-a s c h s.x c.x h.2 h.11) s.x c.x h.2
+implied-sound Tya s c h = nz (record s { a = s.y }) (record c { a = c.y }) (set-a s c h s.y c.y h.3 h.12) s.y c.y h.3
+implied-sound Tsx s c h = nz (record s { x = s.s }) (record c { x = c.s }) (set-x s c h s.s c.s h.4 h.13) s.s c.s h.4
+implied-sound Txs s c h = set-s s c h s.x c.x h.2 h.11
+implied-sound Inx s c h =
+  nz (record s { x = on1 up s.x }) (record c { x = (c.x + 1) % 256 })
+    (set-x s c h (on1 up s.x) ((c.x + 1) % 256) (fits-on1 up s.x c.x h.2) omega)
+    (on1 up s.x) ((c.x + 1) % 256) (fits-on1 up s.x c.x h.2)
+implied-sound Iny s c h =
+  nz (record s { y = on1 up s.y }) (record c { y = (c.y + 1) % 256 })
+    (set-y s c h (on1 up s.y) ((c.y + 1) % 256) (fits-on1 up s.y c.y h.3) omega)
+    (on1 up s.y) ((c.y + 1) % 256) (fits-on1 up s.y c.y h.3)
+implied-sound Dex s c h =
+  nz (record s { x = on1 down s.x }) (record c { x = (c.x + 255) % 256 })
+    (set-x s c h (on1 down s.x) ((c.x + 255) % 256) (fits-on1 down s.x c.x h.2) omega)
+    (on1 down s.x) ((c.x + 255) % 256) (fits-on1 down s.x c.x h.2)
+implied-sound Dey s c h =
+  nz (record s { y = on1 down s.y }) (record c { y = (c.y + 255) % 256 })
+    (set-y s c h (on1 down s.y) ((c.y + 255) % 256) (fits-on1 down s.y c.y h.3) omega)
+    (on1 down s.y) ((c.y + 255) % 256) (fits-on1 down s.y c.y h.3)
+implied-sound Nop s c h = h
+
+pub register-sound : (reg : Reg) (s : State) (c : Cpu) → Holds s c
+  → Fits (a_register reg s) (register reg c) × (register reg c < 256)
+register-sound RegA s c h = (h.1, h.10)
+register-sound RegX s c h = (h.2, h.11)
+register-sound RegY s c h = (h.3, h.12)
+
+pub taken-sound : (test : Cond) (s : State) (c : Cpu) → Holds s c → Fits (a_taken test s) (taken test c)
+taken-sound Bpl s c h = fits-on1 not s.negative c.negative h.9
+taken-sound Bmi s c h = h.9
+taken-sound Bvc s c h = fits-on1 not s.overflow c.overflow h.8
+taken-sound Bvs s c h = h.8
+taken-sound Bcc s c h = fits-on1 not s.carry c.carry h.5
+taken-sound Bcs s c h = h.5
+taken-sound Bne s c h = fits-on1 not s.zero c.zero h.6
+taken-sound Beq s c h = h.6
+
+-- ---- The bus
+
+abbrev V : List ℕ → (ℕ → ℕ) → Atari → ℕ → ℕ
+V rom world b addr = (machine rom world).value b addr
+
+abbrev R : List ℕ → (ℕ → ℕ) → Atari → ℕ → Atari
+R rom world b addr = (machine rom world).after_read b addr
+
+abbrev W : List ℕ → (ℕ → ℕ) → Atari → ℕ → ℕ → Atari
+W rom world b addr v = (machine rom world).after_write b addr v
+
+small3 : (p q : Bool) (x y z : ℕ) → cond p (x % 256) (cond q (y % 256) (z % 256)) < 256
+small3 true q x y z = omega
+small3 false true x y z = omega
+small3 false false x y z = omega
+
+byte-read : (rom : List ℕ) (world : ℕ → ℕ) (b : Atari) (addr : ℕ) → V rom world b addr < 256
+byte-read rom world b addr =
+  small3 (in_rom (addr % 8192)) (in_ram (addr % 8192)) (get_or rom (addr % 8192 % 2048) 0) (b.ram (addr % 8192 % 128))
+    (world b.heard)
+
+keeps-to : (before : ℕ → ℕ) (s t : State) (ram : ℕ → ℕ) → t.ram ≡ s.ram → Keeps before s ram → Keeps before t ram
+keeps-to before s t ram same keeps =
+  subst (λ cells. (length cells ≡ 128) × ((j : ℕ) → j < 128 → Agrees (get_or cells j Lost) (before j) (ram j)))
+    (sym same) keeps
+
+after-read : (rom : List ℕ) (world before : ℕ → ℕ) (s : State) (b : Atari) → Keeps before s b.ram → (addr : ℕ)
+  → Keeps before s (R rom world b addr).ram
+after-read rom world before s b keeps addr = subst (λ ram. Keeps before s ram) (sym (calm rom world b addr)) keeps
+
+operand-sound : (rom : List ℕ) (world before : ℕ → ℕ) (s : State) (c : Cpu) (b : Atari) → Holds s c → Keeps before s b.ram
+  → (k : ℕ) → Fits (operand rom s k) (V rom world b (ahead c.pc k))
+operand-sound rom world before s c b h keeps k =
+  peek-sound rom world before s b keeps (Some (ahead s.pc k)) (ahead c.pc k) (ap (λ p. ahead p k) h.0)
+
+write-holds : (p : Bool) (s : State) (cells : List Cell) (c : Cpu) → Holds s c
+  → Holds (cond p (record s { ram = cells }) s) c
+write-holds true s cells c h = h
+write-holds false s cells c h = h
+
+holds-write : (s : State) (c : Cpu) → Holds s c → (addr : ℕ) (v : Option ℕ) → Holds (write s addr v) c
+holds-write s c h addr v = write-holds (in_ram (addr % 8192)) s (set s.ram (addr % 8192 % 128) (as_cell v)) c h
+
+-- ---- Finding the operand
+
+abbrev Finds : (ℕ → ℕ) → State → Option ℕ → Found Atari → Type 0
+Finds before s o f = Fits o f.addr × Keeps before s f.bus.ram
+
+chosen : (p : Bool) (before : ℕ → ℕ) (s : State) (addr : ℕ) (b b' : Atari) → Keeps before s b.ram → Keeps before s b'.ram
+  → ((cond p (found addr b' 1) (found addr b 0)).addr ≡ addr)
+    × Keeps before s (cond p (found addr b' 1) (found addr b 0)).bus.ram
+chosen true before s addr b b' keeps keeps' = (refl, keeps')
+chosen false before s addr b b' keeps keeps' = (refl, keeps)
+
+indexed-sound : (rom : List ℕ) (world before : ℕ → ℕ) (s : State) (writes : Bool) (base index : ℕ) (b : Atari)
+  → Keeps before s b.ram
+  → ((indexed (machine rom world) writes base index b).addr ≡ (base + index) % 65536)
+    × Keeps before s (indexed (machine rom world) writes base index b).bus.ram
+indexed-sound rom world before s writes base index b keeps =
+  chosen (writes || not (eqb (high ((base + index) % 65536)) (high base))) before s ((base + index) % 65536) b
+    (R rom world b (word (low ((base + index) % 65536)) (high base))) keeps
+    (after-read rom world before s b keeps (word (low ((base + index) % 65536)) (high base)))
+
+zp-indexed : (rom : List ℕ) (world before : ℕ → ℕ) (s : State) (c : Cpu) (b : Atari) → Holds s c → Keeps before s b.ram
+  → (oi : Option ℕ) (index : ℕ) → Fits oi index
+  → Finds before s (on2 (within 256) (operand rom s 1) oi) (zero_page_indexed (machine rom world) index c b)
+zp-indexed rom world before s c b h keeps oi index fit =
+  ( fits-on2 (within 256) (operand rom s 1) oi (V rom world b (ahead c.pc 1)) index
+      (operand-sound rom world before s c b h keeps 1) fit
+  , after-read rom world before s (R rom world b (ahead c.pc 1)) (after-read rom world before s b keeps (ahead c.pc 1))
+      (V rom world b (ahead c.pc 1)) )
+
+absolute-sound : (rom : List ℕ) (world before : ℕ → ℕ) (s : State) (c : Cpu) (b : Atari) → Holds s c
+  → Keeps before s b.ram
+  → Finds before s (on2 word (operand rom s 1) (operand rom s 2)) (absolute (machine rom world) c b)
+absolute-sound rom world before s c b h keeps =
+  let b1 = R rom world b (ahead c.pc 1) in
+  let k1 = after-read rom world before s b keeps (ahead c.pc 1) in
+  ( fits-on2 word (operand rom s 1) (operand rom s 2) (V rom world b (ahead c.pc 1)) (V rom world b1 (ahead c.pc 2))
+      (operand-sound rom world before s c b h keeps 1) (operand-sound rom world before s c b1 h k1 2)
+  , after-read rom world before s b1 k1 (ahead c.pc 2) )
+
+abs-indexed : (rom : List ℕ) (world before : ℕ → ℕ) (s : State) (c : Cpu) (b : Atari) → Holds s c → Keeps before s b.ram
+  → (writes : Bool) (oi : Option ℕ) (index : ℕ) → Fits oi index
+  → Finds before s (on2 (within 65536) (on2 word (operand rom s 1) (operand rom s 2)) oi)
+      (indexed (machine rom world) writes (absolute (machine rom world) c b).addr index
+        (absolute (machine rom world) c b).bus)
+abs-indexed rom world before s c b h keeps writes oi index fit =
+  let base = absolute (machine rom world) c b in
+  let fb = absolute-sound rom world before s c b h keeps in
+  let f = indexed-sound rom world before s writes base.addr index base.bus fb.1 in
+  ( fits-to (on2 (within 65536) (on2 word (operand rom s 1) (operand rom s 2)) oi) ((base.addr + index) % 65536)
+      (indexed (machine rom world) writes base.addr index base.bus).addr f.0
+      (fits-on2 (within 65536) (on2 word (operand rom s 1) (operand rom s 2)) oi base.addr index fb.0 fit)
+  , f.1 )
+
+-- The address that the abstract machine finds, if any, is the one that the processor finds,
+-- and finding it changes no byte of RAM.
+pub find-sound : (rom : List ℕ) (world before : ℕ → ℕ) (writes : Bool) (mode : Mode) (s : State) (c : Cpu) (b : Atari)
+  → Holds s c → Keeps before s b.ram
+  → Finds before s (a_find rom mode s) (find (machine rom world) writes mode c b)
+find-sound rom world before writes Zp s c b h keeps =
+  (operand-sound rom world before s c b h keeps 1, after-read rom world before s b keeps (ahead c.pc 1))
+find-sound rom world before writes ZpX s c b h keeps = zp-indexed rom world before s c b h keeps s.x c.x h.2
+find-sound rom world before writes ZpY s c b h keeps = zp-indexed rom world before s c b h keeps s.y c.y h.3
+find-sound rom world before writes Abs s c b h keeps = absolute-sound rom world before s c b h keeps
+find-sound rom world before writes AbsX s c b h keeps = abs-indexed rom world before s c b h keeps writes s.x c.x h.2
+find-sound rom world before writes AbsY s c b h keeps = abs-indexed rom world before s c b h keeps writes s.y c.y h.3
+find-sound rom world before writes IndX s c b h keeps =
+  let at = zero_page_indexed (machine rom world) c.x c b in
+  let ao = on2 (within 256) (operand rom s 1) s.x in
+  let fa = zp-indexed rom world before s c b h keeps s.x c.x h.2 in
+  let b1 = R rom world at.bus at.addr in
+  let k1 = after-read rom world before s at.bus fa.1 at.addr in
+  ( fits-on2 word (peek rom s ao) (peek rom s (on1 next_in_page ao)) (V rom world at.bus at.addr)
+      (V rom world b1 ((at.addr + 1) % 256))
+      (peek-sound rom world before s at.bus fa.1 ao at.addr fa.0)
+      (peek-sound rom world before s b1 k1 (on1 next_in_page ao) ((at.addr + 1) % 256)
+        (fits-on1 next_in_page ao at.addr fa.0))
+  , after-read rom world before s b1 k1 ((at.addr + 1) % 256) )
+find-sound rom world before writes IndY s c b h keeps =
+  let at = V rom world b (ahead c.pc 1) in
+  let ao = operand rom s 1 in
+  let fa = operand-sound rom world before s c b h keeps 1 in
+  let b1 = R rom world b (ahead c.pc 1) in
+  let k1 = after-read rom world before s b keeps (ahead c.pc 1) in
+  let b2 = R rom world b1 at in
+  let k2 = after-read rom world before s b1 k1 at in
+  let b3 = R rom world b2 ((at + 1) % 256) in
+  let k3 = after-read rom world before s b2 k2 ((at + 1) % 256) in
+  let pointer = word (V rom world b1 at) (V rom world b2 ((at + 1) % 256)) in
+  let op = on2 word (peek rom s ao) (peek rom s (on1 next_in_page ao)) in
+  let fp : Fits op pointer =
+    fits-on2 word (peek rom s ao) (peek rom s (on1 next_in_page ao)) (V rom world b1 at)
+      (V rom world b2 ((at + 1) % 256)) (peek-sound rom world before s b1 k1 ao at fa)
+      (peek-sound rom world before s b2 k2 (on1 next_in_page ao) ((at + 1) % 256) (fits-on1 next_in_page ao at fa)) in
+  let f = indexed-sound rom world before s writes pointer c.y b3 k3 in
+  ( fits-to (on2 (within 65536) op s.y) ((pointer + c.y) % 65536)
+      (indexed (machine rom world) writes pointer c.y b3).addr f.0
+      (fits-on2 (within 65536) op s.y pointer c.y fp h.3)
+  , f.1 )
+
+-- ---- One instruction
+
+-- The machine is as a state says: its registers, and its RAM against the RAM at the start.
+abbrev pub Meets : (ℕ → ℕ) → State → Cpu → Atari → Type 0
+Meets before s c b = Holds s c × Keeps before s b.ram
+
+abbrev pub Lands : (ℕ → ℕ) → Next → Cpu → Atari → Type 0
+Lands before Stuck c b = ⊤
+Lands before (One t) c b = Meets before t c b
+Lands before (Two t u) c b = Meets before t c b ⊎ Meets before u c b
+
+stepped : (t : State) (d : Cpu) → Holds t d → (k pc : ℕ) → d.pc ≡ pc → Holds (on t k) (jump d (ahead pc k))
+stepped t d h k pc same = set-pc t d h (ahead t.pc k) (ahead pc k) (ap (λ p. ahead p k) (sym same ∙ h.0))
+
+cond-pc : (d : Bool) (x y : Cpu) (p : ℕ) → x.pc ≡ p → y.pc ≡ p → (cond d x y).pc ≡ p
+cond-pc true x y p first second = first
+cond-pc false x y p first second = second
+
+alu-pc : (op : Read) (c : Cpu) (m : ℕ) → (alu op c m).pc ≡ c.pc
+alu-pc Ora c m = refl
+alu-pc And c m = refl
+alu-pc Eor c m = refl
+alu-pc Adc c m = cond-pc c.decimal (adc_decimal c m) (adc_binary c m) c.pc refl refl
+alu-pc Sbc c m = cond-pc c.decimal (sbc_decimal c m) (sbc_binary c m) c.pc refl refl
+alu-pc Cmp c m = refl
+alu-pc Cpx c m = refl
+alu-pc Cpy c m = refl
+alu-pc Bit c m = refl
+alu-pc Lda c m = refl
+alu-pc Ldx c m = refl
+alu-pc Ldy c m = refl
+
+alu-ram : (op : Read) (s : State) (m : Option ℕ) → (a_alu op s m).ram ≡ s.ram
+alu-ram Ora s m = refl
+alu-ram And s m = refl
+alu-ram Eor s m = refl
+alu-ram Adc s m = refl
+alu-ram Sbc s m = refl
+alu-ram Cmp s m = refl
+alu-ram Cpx s m = refl
+alu-ram Cpy s m = refl
+alu-ram Bit s m = refl
+alu-ram Lda s m = refl
+alu-ram Ldx s m = refl
+alu-ram Ldy s m = refl
+
+implied-pc : (op : Implied) (c : Cpu) → (implied op c).pc ≡ c.pc
+implied-pc Clc c = refl
+implied-pc Sec c = refl
+implied-pc Cli c = refl
+implied-pc Sei c = refl
+implied-pc Clv c = refl
+implied-pc Cld c = refl
+implied-pc Sed c = refl
+implied-pc Tax c = refl
+implied-pc Tay c = refl
+implied-pc Txa c = refl
+implied-pc Tya c = refl
+implied-pc Tsx c = refl
+implied-pc Txs c = refl
+implied-pc Inx c = refl
+implied-pc Iny c = refl
+implied-pc Dex c = refl
+implied-pc Dey c = refl
+implied-pc Nop c = refl
+
+implied-ram : (op : Implied) (s : State) → (a_implied op s).ram ≡ s.ram
+implied-ram Clc s = refl
+implied-ram Sec s = refl
+implied-ram Cli s = refl
+implied-ram Sei s = refl
+implied-ram Clv s = refl
+implied-ram Cld s = refl
+implied-ram Sed s = refl
+implied-ram Tax s = refl
+implied-ram Tay s = refl
+implied-ram Txa s = refl
+implied-ram Tya s = refl
+implied-ram Tsx s = refl
+implied-ram Txs s = refl
+implied-ram Inx s = refl
+implied-ram Iny s = refl
+implied-ram Dex s = refl
+implied-ram Dey s = refl
+implied-ram Nop s = refl
+
+read-done : (rom : List ℕ) (world before : ℕ → ℕ) (op : Read) (s : State) (c : Cpu) (b : Atari) (k : ℕ) → Holds s c
+  → Keeps before s b.ram → (mo : Option ℕ) (m : ℕ) → Fits mo m → m < 256
+  → Meets before (on (a_alu op s mo) k) (jump (alu op c m) (ahead c.pc k)) b
+read-done rom world before op s c b k h keeps mo m fit small =
+  ( stepped (a_alu op s mo) (alu op c m) (alu-sound op s c h mo m fit small) k c.pc (alu-pc op c m)
+  , keeps-to before s (on (a_alu op s mo) k) b.ram (alu-ram op s mo) keeps )
+
+store-case : (rom : List ℕ) (world before : ℕ → ℕ) (s : State) (c : Cpu) (b : Atari) (k : ℕ) (mv : Option ℕ) (v : ℕ)
+  → Holds s c → Keeps before s b.ram → Fits mv v → v < 256 → (o : Option ℕ) (addr : ℕ) → Fits o addr
+  → Lands before (elim o [ None ↦ Stuck | Some a ↦ One (on (write s a mv) k) ]) (jump c (ahead c.pc k))
+      (W rom world b addr v)
+store-case rom world before s c b k mv v h keeps fitv small None addr fit = tt
+store-case rom world before s c b k mv v h keeps fitv small (Some a) addr fit =
+  subst (λ x. Meets before (on (write s a mv) k) (jump c (ahead c.pc k)) (W rom world b x v)) (sym fit)
+    ( stepped (write s a mv) c (holds-write s c h a mv) k c.pc refl
+    , write-sound rom world before s b keeps a v mv small fitv )
+
+modify-case : (rom : List ℕ) (world before : ℕ → ℕ) (op : Modify) (s : State) (c : Cpu) (b : Atari) (k : ℕ) → Holds s c
+  → Keeps before s b.ram → (o : Option ℕ) (addr : ℕ) → Fits o addr
+  → Lands before
+      (elim o [
+        None ↦ Stuck
+      | Some a ↦
+          One (on (a_modify op (write (write s a (peek rom s (Some a))) a (a_changed op s (peek rom s (Some a))))
+            (peek rom s (Some a))) k)
+      ])
+      (jump (modify op c (V rom world b addr)) (ahead c.pc k))
+      (W rom world (W rom world (R rom world b addr) addr (V rom world b addr)) addr
+        (changed op c (V rom world b addr)))
+modify-case rom world before op s c b k h keeps None addr fit = tt
+modify-case rom world before op s c b k h keeps (Some a) addr fit =
+  let old = V rom world b a in
+  let oo = peek rom s (Some a) in
+  let fo : Fits oo old = peek-sound rom world before s b keeps (Some a) a refl in
+  let s1 = write s a oo in
+  let b1 = W rom world (R rom world b a) a old in
+  let k1 : Keeps before s1 b1.ram =
+    write-sound rom world before s (R rom world b a) (after-read rom world before s b keeps a) a old oo
+      (byte-read rom world b a) fo in
+  let s2 = write s1 a (a_changed op s oo) in
+  let k2 : Keeps before s2 (W rom world b1 a (changed op c old)).ram =
+    write-sound rom world before s1 b1 k1 a (changed op c old) (a_changed op s oo)
+      (changed-small op c old (byte-read rom world b a)) (changed-fits op s c h oo old fo) in
+  subst (λ x. Meets before (on (a_modify op s2 oo) k) (jump (modify op c (V rom world b x)) (ahead c.pc k))
+      (W rom world (W rom world (R rom world b x) x (V rom world b x)) x (changed op c (V rom world b x))))
+    (sym fit)
+    ( stepped (a_modify op s2 oo) (modify op c old)
+        (modify-sound op s2 c (holds-write s1 c (holds-write s c h a oo) a (a_changed op s oo)) oo old fo) k c.pc refl
+    , k2 )
+
+went : (before : ℕ → ℕ) (s : State) (c : Cpu) (p pm : ℕ) (q : Bool) (b2 b3 : Atari) → Holds s c → pm ≡ p
+  → Keeps before s b2.ram → Keeps before s b3.ram
+  → Meets before (to s p) (cond q (after (jump c pm) b2 3) (after (jump c pm) b3 4)).cpu
+      (cond q (after (jump c pm) b2 3) (after (jump c pm) b3 4)).bus
+went before s c p pm true b2 b3 h same k2 k3 = (set-pc s c h p pm same, k2)
+went before s c p pm false b2 b3 h same k2 k3 = (set-pc s c h p pm same, k3)
+
+branch-case : (before : ℕ → ℕ) (s : State) (c : Cpu) (p pm : ℕ) (b1 b2 b3 : Atari) → Holds s c → pm ≡ p
+  → Keeps before s b1.ram → Keeps before s b2.ram → Keeps before s b3.ram
+  → (ot : Option Bool) (t q : Bool) → Fits ot t
+  → Lands before (elim ot [ None ↦ Two (to s p) (on s 2) | Some taken ↦ One (cond taken (to s p) (on s 2)) ])
+      (cond t (cond q (after (jump c pm) b2 3) (after (jump c pm) b3 4)) (after (jump c (ahead c.pc 2)) b1 2)).cpu
+      (cond t (cond q (after (jump c pm) b2 3) (after (jump c pm) b3 4)) (after (jump c (ahead c.pc 2)) b1 2)).bus
+branch-case before s c p pm b1 b2 b3 h same k1 k2 k3 None true q fit = inl (went before s c p pm q b2 b3 h same k2 k3)
+branch-case before s c p pm b1 b2 b3 h same k1 k2 k3 None false q fit = inr (stepped s c h 2 c.pc refl, k1)
+branch-case before s c p pm b1 b2 b3 h same k1 k2 k3 (Some true) true q fit = went before s c p pm q b2 b3 h same k2 k3
+branch-case before s c p pm b1 b2 b3 h same k1 k2 k3 (Some false) false q fit = (stepped s c h 2 c.pc refl, k1)
+branch-case before s c p pm b1 b2 b3 h same k1 k2 k3 (Some true) false q fit = absurd (grind_qf only fit)
+branch-case before s c p pm b1 b2 b3 h same k1 k2 k3 (Some false) true q fit = absurd (grind_qf only fit)
+
+branch-sound : (before : ℕ → ℕ) (s : State) (c : Cpu) (b1 b2 b3 : Atari) → Holds s c
+  → Keeps before s b1.ram → Keeps before s b2.ram → Keeps before s b3.ram
+  → (od : Option ℕ) (d : ℕ) → Fits od d → (ot : Option Bool) (t q : Bool) → Fits ot t
+  → Lands before
+      (elim od [
+        None ↦ Stuck
+      | Some distance ↦
+          elim ot [
+            None ↦ Two (to s (target (ahead s.pc 2) distance)) (on s 2)
+          | Some taken ↦ One (cond taken (to s (target (ahead s.pc 2) distance)) (on s 2))
+          ]
+      ])
+      (cond t (cond q (after (jump c (target (ahead c.pc 2) d)) b2 3) (after (jump c (target (ahead c.pc 2) d)) b3 4))
+        (after (jump c (ahead c.pc 2)) b1 2)).cpu
+      (cond t (cond q (after (jump c (target (ahead c.pc 2) d)) b2 3) (after (jump c (target (ahead c.pc 2) d)) b3 4))
+        (after (jump c (ahead c.pc 2)) b1 2)).bus
+branch-sound before s c b1 b2 b3 h k1 k2 k3 None d fitd ot t q fit = tt
+branch-sound before s c b1 b2 b3 h k1 k2 k3 (Some d1) d fitd ot t q fit =
+  branch-case before s c (target (ahead s.pc 2) d1) (target (ahead c.pc 2) d) b1 b2 b3 h
+    (ap (λ v. target (ahead v 2) d) h.0 ∙ ap (λ v. target (ahead s.pc 2) v) fitd) k1 k2 k3 ot t q fit
+
+jump-case : (before : ℕ → ℕ) (s : State) (c : Cpu) (b : Atari) → Holds s c → Keeps before s b.ram
+  → (o : Option ℕ) (addr : ℕ) → Fits o addr
+  → Lands before (elim o [ None ↦ Stuck | Some a ↦ One (to s a) ]) (jump c addr) b
+jump-case before s c b h keeps None addr fit = tt
+jump-case before s c b h keeps (Some a) addr fit = (set-pc s c h a addr fit, keeps)
+
+jsr-land : (before : ℕ → ℕ) (t : State) (c : Cpu) (sp : ℕ) (b : Atari) → Holds t c → Keeps before t b.ram
+  → (o : Option ℕ) (addr : ℕ) → Fits o addr
+  → Lands before (elim o [ None ↦ Stuck | Some a ↦ One (record t { s = Some ((sp + 254) % 256); pc = a }) ])
+      (record c { s = (sp + 254) % 256; pc = addr }) b
+jsr-land before t c sp b h keeps None addr fit = tt
+jsr-land before t c sp b h keeps (Some a) addr fit =
+  ( set-pc (record t { s = Some ((sp + 254) % 256) }) (record c { s = (sp + 254) % 256 })
+      (set-s t c h (Some ((sp + 254) % 256)) ((sp + 254) % 256) refl omega) a addr fit
+  , keeps )
+
+abbrev jsr-bus : List ℕ → (ℕ → ℕ) → Cpu → Atari → ℕ → Atari
+jsr-bus rom world c b sp =
+  W rom world (W rom world (R rom world (R rom world b (ahead c.pc 1)) (stack sp)) (stack sp) (high (ahead c.pc 2)))
+    (stack (sp + 255)) (low (ahead c.pc 2))
+
+jsr-case : (rom : List ℕ) (world before : ℕ → ℕ) (s : State) (c : Cpu) (b : Atari) → Holds s c → Keeps before s b.ram
+  → (osp : Option ℕ) (spm : ℕ) → Fits osp spm
+  → Lands before
+      (elim osp [
+        None ↦ Stuck
+      | Some sp ↦
+          let pushed = write (write s (stack sp) (Some (high (ahead s.pc 2)))) (stack (sp + 255)) (Some (low (ahead s.pc 2))) in
+          elim (on2 word (operand rom s 1) (peek rom pushed (Some (ahead s.pc 2)))) [
+            None ↦ Stuck
+          | Some addr ↦ One (record pushed { s = Some ((sp + 254) % 256); pc = addr })
+          ]
+      ])
+      (record c { s = (spm + 254) % 256;
+                  pc = word (V rom world b (ahead c.pc 1)) (V rom world (jsr-bus rom world c b spm) (ahead c.pc 2)) })
+      (R rom world (jsr-bus rom world c b spm) (ahead c.pc 2))
+jsr-case rom world before s c b h keeps None spm fit = tt
+jsr-case rom world before s c b h keeps (Some sp) spm fit =
+  let b1 = R rom world (R rom world b (ahead c.pc 1)) (stack sp) in
+  let kb1 = after-read rom world before s (R rom world b (ahead c.pc 1))
+    (after-read rom world before s b keeps (ahead c.pc 1)) (stack sp) in
+  let s1 = write s (stack sp) (Some (high (ahead s.pc 2))) in
+  let k1 = write-sound rom world before s b1 kb1 (stack sp) (high (ahead c.pc 2)) (Some (high (ahead s.pc 2))) omega
+    (ap (λ p. high (ahead p 2)) h.0) in
+  let s2 = write s1 (stack (sp + 255)) (Some (low (ahead s.pc 2))) in
+  let b3 = jsr-bus rom world c b sp in
+  let k2 : Keeps before s2 b3.ram =
+    write-sound rom world before s1 (W rom world b1 (stack sp) (high (ahead c.pc 2))) k1 (stack (sp + 255))
+      (low (ahead c.pc 2)) (Some (low (ahead s.pc 2))) omega (ap (λ p. low (ahead p 2)) h.0) in
+  let h2 = holds-write s1 c (holds-write s c h (stack sp) (Some (high (ahead s.pc 2)))) (stack (sp + 255))
+    (Some (low (ahead s.pc 2))) in
+  subst (λ x. Lands before
+      (elim (on2 word (operand rom s 1) (peek rom s2 (Some (ahead s.pc 2)))) [
+        None ↦ Stuck
+      | Some addr ↦ One (record s2 { s = Some ((sp + 254) % 256); pc = addr })
+      ])
+      (record c { s = (x + 254) % 256;
+                  pc = word (V rom world b (ahead c.pc 1)) (V rom world (jsr-bus rom world c b x) (ahead c.pc 2)) })
+      (R rom world (jsr-bus rom world c b x) (ahead c.pc 2)))
+    (sym fit)
+    (jsr-land before s2 c sp (R rom world b3 (ahead c.pc 2)) h2 (after-read rom world before s2 b3 k2 (ahead c.pc 2))
+      (on2 word (operand rom s 1) (peek rom s2 (Some (ahead s.pc 2))))
+      (word (V rom world b (ahead c.pc 1)) (V rom world b3 (ahead c.pc 2)))
+      (fits-on2 word (operand rom s 1) (peek rom s2 (Some (ahead s.pc 2))) (V rom world b (ahead c.pc 1))
+        (V rom world b3 (ahead c.pc 2)) (operand-sound rom world before s c b h keeps 1)
+        (peek-sound rom world before s2 b3 k2 (Some (ahead s.pc 2)) (ahead c.pc 2) (ap (λ p. ahead p 2) h.0))))
+
+rts-land : (rom : List ℕ) (world before : ℕ → ℕ) (s : State) (c : Cpu) (sp : ℕ) (b : Atari) → Holds s c
+  → Keeps before s b.ram → (o : Option ℕ) (back : ℕ) → Fits o back
+  → Lands before (elim o [ None ↦ Stuck | Some k ↦ One (record s { s = Some ((sp + 2) % 256); pc = ahead k 1 }) ])
+      (record c { s = (sp + 2) % 256; pc = ahead back 1 }) (R rom world b back)
+rts-land rom world before s c sp b h keeps None back fit = tt
+rts-land rom world before s c sp b h keeps (Some k) back fit =
+  ( set-pc (record s { s = Some ((sp + 2) % 256) }) (record c { s = (sp + 2) % 256 })
+      (set-s s c h (Some ((sp + 2) % 256)) ((sp + 2) % 256) refl omega) (ahead k 1) (ahead back 1)
+      (ap (λ v. ahead v 1) fit)
+  , after-read rom world before s b keeps back )
+
+abbrev rts-bus : List ℕ → (ℕ → ℕ) → Cpu → Atari → ℕ → Atari
+rts-bus rom world c b sp = R rom world (R rom world b (ahead c.pc 1)) (stack sp)
+
+abbrev rts-back : List ℕ → (ℕ → ℕ) → Cpu → Atari → ℕ → ℕ
+rts-back rom world c b sp =
+  word (V rom world (rts-bus rom world c b sp) (stack (sp + 1)))
+    (V rom world (R rom world (rts-bus rom world c b sp) (stack (sp + 1))) (stack (sp + 2)))
+
+rts-case : (rom : List ℕ) (world before : ℕ → ℕ) (s : State) (c : Cpu) (b : Atari) → Holds s c → Keeps before s b.ram
+  → (osp : Option ℕ) (spm : ℕ) → Fits osp spm
+  → Lands before
+      (elim osp [
+        None ↦ Stuck
+      | Some sp ↦
+          elim (on2 word (peek rom s (Some (stack (sp + 1)))) (peek rom s (Some (stack (sp + 2))))) [
+            None ↦ Stuck
+          | Some back ↦ One (record s { s = Some ((sp + 2) % 256); pc = ahead back 1 })
+          ]
+      ])
+      (record c { s = (spm + 2) % 256; pc = ahead (rts-back rom world c b spm) 1 })
+      (R rom world
+        (R rom world (R rom world (rts-bus rom world c b spm) (stack (spm + 1))) (stack (spm + 2)))
+        (rts-back rom world c b spm))
+rts-case rom world before s c b h keeps None spm fit = tt
+rts-case rom world before s c b h keeps (Some sp) spm fit =
+  let b1 = rts-bus rom world c b sp in
+  let k1 = after-read rom world before s (R rom world b (ahead c.pc 1))
+    (after-read rom world before s b keeps (ahead c.pc 1)) (stack sp) in
+  let b2 = R rom world b1 (stack (sp + 1)) in
+  let k2 = after-read rom world before s b1 k1 (stack (sp + 1)) in
+  let b3 = R rom world b2 (stack (sp + 2)) in
+  let k3 = after-read rom world before s b2 k2 (stack (sp + 2)) in
+  subst (λ x. Lands before
+      (elim (on2 word (peek rom s (Some (stack (sp + 1)))) (peek rom s (Some (stack (sp + 2))))) [
+        None ↦ Stuck
+      | Some back ↦ One (record s { s = Some ((sp + 2) % 256); pc = ahead back 1 })
+      ])
+      (record c { s = (x + 2) % 256; pc = ahead (rts-back rom world c b x) 1 })
+      (R rom world
+        (R rom world (R rom world (rts-bus rom world c b x) (stack (x + 1))) (stack (x + 2)))
+        (rts-back rom world c b x)))
+    (sym fit)
+    (rts-land rom world before s c sp b3 h k3
+      (on2 word (peek rom s (Some (stack (sp + 1)))) (peek rom s (Some (stack (sp + 2)))))
+      (rts-back rom world c b sp)
+      (fits-on2 word (peek rom s (Some (stack (sp + 1)))) (peek rom s (Some (stack (sp + 2))))
+        (V rom world b1 (stack (sp + 1))) (V rom world b2 (stack (sp + 2)))
+        (peek-sound rom world before s b1 k1 (Some (stack (sp + 1))) (stack (sp + 1)) refl)
+        (peek-sound rom world before s b2 k2 (Some (stack (sp + 2))) (stack (sp + 2)) refl)))
+
+-- One instruction, the opcode already read: the machine lands in a successor, if there is one.
+pub exec-sound : (rom : List ℕ) (world before : ℕ → ℕ) (instr : Instr) (s : State) (c : Cpu) (b : Atari) → Holds s c
+  → Keeps before s b.ram
+  → Lands before (a_exec rom instr s) (exec (machine rom world) instr c b).cpu (exec (machine rom world) instr c b).bus
+exec-sound rom world before (ReadImm op) s c b h keeps =
+  read-done rom world before op s c (R rom world b (ahead c.pc 1)) 2 h
+    (after-read rom world before s b keeps (ahead c.pc 1)) (operand rom s 1) (V rom world b (ahead c.pc 1))
+    (operand-sound rom world before s c b h keeps 1) (byte-read rom world b (ahead c.pc 1))
+exec-sound rom world before (ReadMem op mode) s c b h keeps =
+  let f = find (machine rom world) false mode c b in
+  let fs = find-sound rom world before false mode s c b h keeps in
+  read-done rom world before op s c (R rom world f.bus f.addr) (bytes mode) h
+    (after-read rom world before s f.bus fs.1 f.addr) (peek rom s (a_find rom mode s)) (V rom world f.bus f.addr)
+    (peek-sound rom world before s f.bus fs.1 (a_find rom mode s) f.addr fs.0) (byte-read rom world f.bus f.addr)
+exec-sound rom world before (Store reg mode) s c b h keeps =
+  let f = find (machine rom world) true mode c b in
+  let fs = find-sound rom world before true mode s c b h keeps in
+  store-case rom world before s c f.bus (bytes mode) (a_register reg s) (register reg c) h fs.1
+    (register-sound reg s c h).0 (register-sound reg s c h).1 (a_find rom mode s) f.addr fs.0
+exec-sound rom world before (ModifyMem op mode) s c b h keeps =
+  let f = find (machine rom world) true mode c b in
+  let fs = find-sound rom world before true mode s c b h keeps in
+  modify-case rom world before op s c f.bus (bytes mode) h fs.1 (a_find rom mode s) f.addr fs.0
+exec-sound rom world before (ModifyA op) s c b h keeps =
+  ( stepped (record (a_modify op s s.a) { a = a_changed op s s.a }) (record (modify op c c.a) { a = changed op c c.a })
+      (set-a (a_modify op s s.a) (modify op c c.a) (modify-sound op s c h s.a c.a h.1) (a_changed op s s.a)
+        (changed op c c.a) (changed-fits op s c h s.a c.a h.1) (changed-small op c c.a h.10))
+      1 c.pc refl
+  , after-read rom world before s b keeps (ahead c.pc 1) )
+exec-sound rom world before (OneByte op) s c b h keeps =
+  ( stepped (a_implied op s) (implied op c) (implied-sound op s c h) 1 c.pc (implied-pc op c)
+  , keeps-to before s (on (a_implied op s) 1) (R rom world b (ahead c.pc 1)).ram (implied-ram op s)
+      (after-read rom world before s b keeps (ahead c.pc 1)) )
+exec-sound rom world before (Branch test) s c b h keeps =
+  let d = V rom world b (ahead c.pc 1) in
+  let b1 = R rom world b (ahead c.pc 1) in
+  let k1 = after-read rom world before s b keeps (ahead c.pc 1) in
+  let b2 = R rom world b1 (ahead c.pc 2) in
+  let k2 = after-read rom world before s b1 k1 (ahead c.pc 2) in
+  let other = word (low (target (ahead c.pc 2) d)) (high (ahead c.pc 2)) in
+  branch-sound before s c b1 b2 (R rom world b2 other) h k1 k2 (after-read rom world before s b2 k2 other)
+    (operand rom s 1) d (operand-sound rom world before s c b h keeps 1) (a_taken test s) (taken test c)
+    (eqb (high (target (ahead c.pc 2) d)) (high (ahead c.pc 2))) (taken-sound test s c h)
+exec-sound rom world before Jmp s c b h keeps =
+  jump-case before s c (absolute (machine rom world) c b).bus h (absolute-sound rom world before s c b h keeps).1
+    (on2 word (operand rom s 1) (operand rom s 2)) (absolute (machine rom world) c b).addr
+    (absolute-sound rom world before s c b h keeps).0
+exec-sound rom world before Jsr s c b h keeps = jsr-case rom world before s c b h keeps s.s c.s h.4
+exec-sound rom world before Rts s c b h keeps = rts-case rom world before s c b h keeps s.s c.s h.4
+exec-sound rom world before Pha s c b h keeps = tt
+exec-sound rom world before Php s c b h keeps = tt
+exec-sound rom world before Pla s c b h keeps = tt
+exec-sound rom world before Plp s c b h keeps = tt
+exec-sound rom world before JmpInd s c b h keeps = tt
+exec-sound rom world before Rti s c b h keeps = tt
+exec-sound rom world before Brk s c b h keeps = tt
+
+-- ---- One step
+
+-- A step from a state that the machine meets: the opcode was one of the processor's, and
+-- the machine meets a successor. Nothing is said where the abstract machine is stuck.
+abbrev pub Steps : (ℕ → ℕ) → Next → Cpu × Atari × Option ℕ → Type 0
+Steps before Stuck r = ⊤
+Steps before (One t) r = Meets before t r.0 r.1 × ((cycles : ℕ) × (r.2 ≡ Some cycles))
+Steps before (Two t u) r = (Meets before t r.0 r.1 ⊎ Meets before u r.0 r.1) × ((cycles : ℕ) × (r.2 ≡ Some cycles))
+
+landed : (before : ℕ → ℕ) (next : Next) (c : Cpu) (b : Atari) (cycles : ℕ) → Lands before next c b
+  → Steps before next (c, b, Some cycles)
+landed before Stuck c b cycles lands = tt
+landed before (One t) c b cycles lands = (lands, (cycles, refl))
+landed before (Two t u) c b cycles lands = (lands, (cycles, refl))
+
+decoded : (rom : List ℕ) (world before : ℕ → ℕ) (s : State) (c : Cpu) (b : Atari) → Holds s c → Keeps before s b.ram
+  → (oi : Option Instr)
+  → Steps before (elim oi [ None ↦ Stuck | Some instr ↦ a_exec rom instr s ])
+      (elim oi [
+        None ↦ (c, b, None)
+      | Some instr ↦
+          ( (exec (machine rom world) instr c b).cpu, (exec (machine rom world) instr c b).bus
+          , Some (exec (machine rom world) instr c b).cycles )
+      ])
+decoded rom world before s c b h keeps None = tt
+decoded rom world before s c b h keeps (Some instr) =
+  landed before (a_exec rom instr s) (exec (machine rom world) instr c b).cpu (exec (machine rom world) instr c b).bus
+    (exec (machine rom world) instr c b).cycles (exec-sound rom world before instr s c b h keeps)
+
+fetched : (rom : List ℕ) (world before : ℕ → ℕ) (s : State) (c : Cpu) (b : Atari) → Holds s c → Keeps before s b.ram
+  → (oo : Option ℕ) (opcode : ℕ) → Fits oo opcode
+  → Steps before (elim oo [ None ↦ Stuck | Some k ↦ elim (decode k) [ None ↦ Stuck | Some instr ↦ a_exec rom instr s ] ])
+      (elim (decode opcode) [
+        None ↦ (c, b, None)
+      | Some instr ↦
+          ( (exec (machine rom world) instr c b).cpu, (exec (machine rom world) instr c b).bus
+          , Some (exec (machine rom world) instr c b).cycles )
+      ])
+fetched rom world before s c b h keeps None opcode fit = tt
+fetched rom world before s c b h keeps (Some k) opcode fit =
+  subst (λ x. Steps before (elim (decode k) [ None ↦ Stuck | Some instr ↦ a_exec rom instr s ])
+      (elim (decode x) [
+        None ↦ (c, b, None)
+      | Some instr ↦
+          ( (exec (machine rom world) instr c b).cpu, (exec (machine rom world) instr c b).bus
+          , Some (exec (machine rom world) instr c b).cycles )
+      ]))
+    (sym fit) (decoded rom world before s c b h keeps (decode k))
+
+-- The abstract step covers the processor's step on the console, for any `world`.
+pub step-sound : (rom : List ℕ) (world before : ℕ → ℕ) (s : State) (c : Cpu) (b : Atari) → Holds s c
+  → Keeps before s b.ram → Steps before (a_step rom s) (step Atari (machine rom world) c b)
+step-sound rom world before s c b h keeps =
+  fetched rom world before s c (R rom world b c.pc) h (after-read rom world before s b keeps c.pc)
+    (peek rom s (Some s.pc)) (V rom world b c.pc) (peek-sound rom world before s b keeps (Some s.pc) c.pc h.0)

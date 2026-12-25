@@ -1,0 +1,295 @@
+-- FRAME: what one pass of the cartridge's main loop does to the bytes of RAM that decide a race.
+--
+-- It is written from the game's code, not derived from it. `Lift` in Bound.antt is the claim
+-- that the cartridge does this, and the checker of src/play.rt proves it of a dump. The rules
+-- in Rules.antt are not assumed: proofs/Turn.antt proves that a car's frame here is the rules'
+-- `step`.
+--
+-- A byte is a ℕ below 256. Addresses are the cartridge's own, $80 to $FF.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, cond, eqb, false, leb, ltb, not, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌||◌
+from Rattle.dragster.types use frame-Car as Car, frame-Game as Game, frame-Input as Input
+from Rattle.dragster.specs.Rules use period, rate
+
+-- ---- Where the bytes are. The RAM is 128 bytes, seen at $80 to $FF.
+
+abbrev pub byte : (ℕ → ℕ) → ℕ → ℕ
+byte ram addr = ram (addr % 128) % 256
+
+-- The car of player x, 0 or 1.
+abbrev pub car : (ℕ → ℕ) → ℕ → Car
+car ram x = record {
+    tach = byte ram (0xA8 + x);    -- the tachometer
+    lane = byte ram (0xAB + x);    -- where the car is across the track (game 2)
+    high = byte ram (0xB3 + x);    -- the clock: seconds, as two decimal digits
+    mid = byte ram (0xB5 + x);     -- hundredths
+    low = byte ram (0xB7 + x);     -- two more digits, never drawn
+    far = byte ram (0xBA + x);     -- distance; over $60 is over the line
+    speed = byte ram (0xC0 + x);
+    part = byte ram (0xC2 + x);    -- distance, the fraction
+    scrape = byte ram (0xCA + x);  -- not 0: against a wall (game 2)
+    gear = byte ram (0xCC + x);    -- 0 to 4, plus 128 while the clutch is in
+    blown = byte ram (0xCE + x);   -- not 0: the engine has blown
+    off = byte ram (0xD2 + x);     -- not 0: the car is no longer moved
+    out = byte ram (0xD4 + x);     -- not 0: disqualified; a word is drawn in place of the time
+    shift = byte ram (0xD6 + x);   -- the stick's left bit as last seen: 0 held, 4 not
+  }
+
+abbrev pub view : (ℕ → ℕ) → Game
+view ram = record {
+    game = byte ram 0x80;          -- 0 for game 1, 1 for game 2
+    count = byte ram 0x81;         -- the frame counter; its low bit is the player whose turn it is
+    chance = byte ram 0x82;        -- the random byte
+    wait = byte ram 0x8D;          -- the countdown; the clocks run at 0
+    hold = byte ram 0xB0;          -- spaces out a held Select
+    idle = byte ram 0xB9;          -- at 128 and over, nobody moves
+    one = car ram 0;
+    two = car ram 1;
+  }
+
+-- ---- What the frame reads from outside
+
+-- The four bits of the active player's stick: 1 up, 2 down, 4 left, 8 right; clear means held.
+abbrev pub stick : Input → ℕ → ℕ
+stick i x = cond (eqb x 0) (i.stick / 16 % 16) (i.stick % 16)
+
+-- ---- Reset and Select
+
+-- Reset clears $B9 to $FF.
+abbrev pub cleared : Car → Car
+cleared c = record c { far = 0; speed = 0; part = 0; scrape = 0; gear = 0; blown = 0; off = 0; out = 0; shift = 0 }
+
+-- $F6D3 blanks the clock and centres the car.
+abbrev pub lined_up : Car → Car
+lined_up c = record c { high = 0xAA; mid = 0xAA; lane = 4; shift = 4 }
+
+-- Reset: a countdown begins. Tachometers, the frame counter and the game number stay.
+abbrev pub reset : Game → Game
+reset g = record g {
+    idle = 0; wait = 0x9F; chance = 1;
+    one = lined_up (cleared g.one);
+    two = lined_up (cleared g.two);
+  }
+
+-- Select, and power-on: both cars are switched off until Reset.
+abbrev pub chosen : Game → Game
+chosen g = record g {
+    game = g.game % 2; idle = g.game % 2; wait = 0; hold = 0x1E; chance = 1;
+    one = record (lined_up g.one) { gear = g.game % 2 + 1; out = 0; off = 0x1E };
+    two = record (lined_up g.two) { gear = 0x0A; off = 0x1E };
+  }
+
+abbrev pub next_game : Game → Game
+next_game g = chosen (record g { game = (g.game + 1) % 256 })
+
+-- Select changes the game at once, then again only after `hold` has run down.
+abbrev pub selected : Game → Input → Game
+selected g i =
+  cond (eqb (i.switches / 2 % 2) 0)
+    (cond (eqb g.hold 0) (next_game g)
+      (cond (leb 128 ((g.hold + 255) % 256)) (next_game g) (record g { hold = (g.hold + 255) % 256 })))
+    (record g { hold = 0 })
+
+-- ---- The countdown. When it ends, both clocks start from zero.
+
+abbrev pub zeroed : Car → Car
+zeroed c = record c { high = 0; mid = 0; low = 0 }
+
+abbrev pub counted : Game → Game
+counted g =
+  cond (eqb g.wait 0) g
+    (cond (eqb g.wait 1) (record g { wait = 0; one = zeroed g.one; two = zeroed g.two })
+      (record g { wait = g.wait - 1 }))
+
+-- ---- The clock: 0.0334 is added in decimal, a byte at a time, as the NMOS 6502 adds.
+
+-- The sum before it is cut to a byte; 256 and over is a carry.
+abbrev pub dadd : ℕ → ℕ → ℕ → ℕ
+dadd a v carry =
+  let ones = a % 16 + v % 16 + carry in
+  let low = cond (leb 10 ones) ((ones + 6) % 16 + 16) ones in
+  let sum = a / 16 * 16 + v / 16 * 16 + low in
+  cond (leb 160 sum) (sum + 96) sum
+
+abbrev pub low_sum : Car → ℕ
+low_sum c = dadd c.low 0x34 0
+
+abbrev pub mid_sum : Car → ℕ
+mid_sum c = dadd c.mid 0x03 (low_sum c / 256)
+
+abbrev pub high_sum : Car → ℕ
+high_sum c = dadd c.high 0 (mid_sum c / 256)
+
+-- A clock that passes 99.9999 shows 99.99, and its car is switched off.
+abbrev pub clocked : Car → Car
+clocked c =
+  cond (leb 256 (high_sum c))
+    (record c { low = low_sum c % 256; mid = 0x99; high = 0x99 })
+    (record c { low = low_sum c % 256; mid = mid_sum c % 256; high = high_sum c % 256 })
+
+-- ---- Distance
+
+abbrev pub moved : Car → Car
+moved c =
+  cond (eqb c.speed 0) c
+    (record c { part = (c.part + c.speed) % 256; far = (c.far + (c.part + c.speed) / 256) % 256 })
+
+-- What happens to a car that is on before its engine: the clock, if the countdown is over,
+-- then distance.
+abbrev pub before : ℕ → Car → Car
+before wait c =
+  cond (not (eqb c.off 0)) c
+    (cond (eqb wait 0)
+      (cond (leb 256 (high_sum c)) (clocked c) (moved (clocked c)))
+      (moved c))
+
+-- Whether the car is switched off in this frame: it was off, its clock is full, or it has
+-- passed the line.
+abbrev pub stops : ℕ → Car → Bool
+stops wait c =
+  not (eqb c.off 0)
+  || (eqb wait 0 && leb 256 (high_sum c))
+  || (not (eqb c.speed 0) && ltb 0x60 (before wait c).far)
+
+abbrev pub stopped : Car → Car
+stopped c = record c { off = 1; tach = 0 }
+
+-- ---- The engine
+
+-- The gear that drives the car: none while the clutch is in.
+abbrev pub pull : Car → ℕ
+pull c = cond (leb 128 c.gear) 0 c.gear
+
+-- The tachometer moves only on some frames, fewer in a high gear.
+abbrev pub beat : ℕ → Car → Bool
+beat count c = eqb (count / 2 % period (pull c)) 0
+
+-- The button is held. Against a wall it counts only on every other pair of frames.
+abbrev pub gas : ℕ → Input → Car → Bool
+gas count i c = ltb (i.fire % 256) 128 && (eqb c.scrape 0 || eqb (count / 2 % 2) 1)
+
+-- Below 0 the tachometer stops at 0. At 32 the engine blows.
+abbrev pub revved : ℕ → Input → Car → Car
+revved count i c =
+  cond (beat count c)
+    (let raw = cond (gas count i c) ((c.tach + rate (pull c)) % 256) ((c.tach + 256 - rate (pull c)) % 256) in
+     let tach = cond (leb 128 raw) 0 raw in
+     cond (leb 32 tach) (record c { tach = 0; out = 1; lane = 4; blown = 0x1A }) (record c { tach = tach }))
+    c
+
+-- A byte shifted left n times through the carry.
+abbrev pub rolled : ℕ → ℕ → ℕ → ℕ
+rolled zero a carry = a
+rolled (suc n) a carry = rolled n ((2 * a + carry) % 256) (a / 128)
+
+-- The speed that a gear pulls towards.
+abbrev pub top : ℕ → ℕ → ℕ
+top gear tach = rolled (gear - 1) tach (cond (leb 20 tach) 1 0)
+
+-- A car far below that speed drags the engine down.
+abbrev pub pulled : ℕ → Car → Car
+pulled gear c =
+  cond (eqb gear 0) c
+    (cond (ltb (top gear c.tach) c.speed) (record c { speed = c.speed - 1 })
+      (cond (ltb c.speed (top gear c.tach))
+        (record c {
+          speed = (c.speed + 2) % 256;
+          tach = cond (leb 16 (top gear c.tach - c.speed) && eqb c.blown 0) ((c.tach + 255) % 256) c.tach;
+        })
+        c))
+
+abbrev pub engine : ℕ → Input → Car → Car
+engine count i c = cond (eqb c.blown 0) (pulled (pull c) (revved count i c)) c
+
+-- ---- The clutch. Letting it out shifts up, and before the clock runs that is an early start.
+
+abbrev pub shifted : ℕ → ℕ → Car → Car
+shifted wait stick c =
+  cond (eqb (stick / 4 % 2 * 4) c.shift) c
+    (cond (eqb (stick / 4 % 2) 0)
+      (record c { shift = 0; gear = cond (leb 128 c.gear) c.gear (c.gear + 128) })
+      (record c {
+        shift = 4;
+        out = cond (eqb wait 0) c.out 0x1D;
+        gear = cond (leb 4 ((c.gear + 1) % 128)) 4 ((c.gear + 1) % 128);
+      }))
+
+-- ---- Game 2: steering, on every fourth frame of a moving car.
+
+abbrev pub drift : ℕ → ℕ → ℕ
+drift chance stick =
+  cond (eqb (stick % 2) 0) 255 0 + cond (eqb (stick / 2 % 2) 0) 1 0 + cond (leb 128 chance) 2 0 + 255
+
+abbrev pub steered : ℕ → ℕ → ℕ → ℕ → Car → Car
+steered game count chance stick c =
+  cond (eqb (game % 2) 1 && (eqb c.blown 0 && (not (eqb c.speed 0) && eqb (count / 2 % 4) 0)))
+    (cond (leb 128 ((c.lane + drift chance stick) % 256)) (record c { lane = 0; scrape = 1 })
+      (cond (leb 8 ((c.lane + drift chance stick) % 256)) (record c { lane = 8; scrape = 1 })
+        (record c { lane = (c.lane + drift chance stick) % 256; scrape = 0 })))
+    c
+
+-- ---- One car's frame, and the whole frame
+
+abbrev pub driven : Game → Input → ℕ → Car → Car
+driven g i stick c =
+  cond (stops g.wait c) (stopped (before g.wait c))
+    (steered g.game g.count g.chance stick (shifted g.wait stick (engine g.count i (before g.wait c))))
+
+-- Gas on a frame when the tachometer moves keeps the game awake.
+abbrev pub woken : Game → Input → Car → Bool
+woken g i c = not (stops g.wait c) && (eqb c.blown 0 && (beat g.count c && gas g.count i c))
+
+abbrev pub active : Game → ℕ
+active g = g.count % 2
+
+abbrev pub mine : Game → ℕ → Car
+mine g x = cond (eqb x 0) g.one g.two
+
+abbrev pub put : Game → ℕ → Car → Game
+put g x c = cond (eqb x 0) (record g { one = c }) (record g { two = c })
+
+-- The random byte.
+abbrev pub shuffled : ℕ → ℕ
+shuffled a = (2 * a + (a / 128 % 2 + a / 16 % 2) % 2) % 256
+
+-- The frame counter goes up, and every 256 frames so does the idle timer, which sticks at 128.
+abbrev pub ticked : Game → Game
+ticked g =
+  record g {
+    count = (g.count + 1) % 256;
+    idle = cond (eqb ((g.count + 1) % 256) 0) (cond (eqb ((g.idle + 1) % 256) 0) 128 ((g.idle + 1) % 256)) g.idle;
+  }
+
+-- Reset is the switch, or the active player's stick held right alone while both engines are still.
+abbrev pub resets : Game → Input → ℕ → Bool
+resets g i x = (eqb g.one.tach 0 && (eqb g.two.tach 0 && eqb (stick i x) 7)) || eqb (i.switches % 2) 0
+
+-- The active player's car has its turn, unless the game is asleep.
+abbrev pub played : Game → Input → ℕ → Game
+played g i x =
+  cond (leb 128 g.idle) (record g { chance = shuffled g.chance })
+    (record (put g x (driven g i (stick i x) (mine g x))) {
+      idle = cond (woken g i (mine g x)) 0x0C g.idle;
+      chance = shuffled g.chance;
+    })
+
+-- x is the player whose turn it is. After Reset nothing else in the frame runs, unless the
+-- random byte is 0, which it never is after power-on.
+abbrev pub frame : Game → Input → Game
+frame g i =
+  cond (resets g i (active g))
+    (cond (eqb g.chance 0)
+      (played (counted (chosen (record (ticked g) { idle = 0; one = cleared g.one; two = cleared g.two }))) i (active g))
+      (reset (ticked g)))
+    (played (counted (selected (ticked g) i)) i (active g))
+
+-- What power-on leaves at the first picture, whatever was in RAM.
+abbrev pub power_on : Game
+power_on = record {
+    game = 0; count = 0; chance = 2; wait = 0; hold = 0x1E; idle = 0;
+    one = record { tach = 0; lane = 4; high = 0xAA; mid = 0xAA; low = 0; far = 0; speed = 0; part = 0;
+                   scrape = 0; gear = 1; blown = 0; off = 1; out = 0; shift = 4 };
+    two = record { tach = 0; lane = 4; high = 0xAA; mid = 0xAA; low = 0; far = 0; speed = 0; part = 0;
+                   scrape = 0; gear = 0x0A; blown = 0; off = 0x1E; out = 0; shift = 4 };
+  }

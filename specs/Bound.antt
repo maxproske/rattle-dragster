@@ -1,0 +1,165 @@
+-- The theorem about the cartridge.
+--
+-- `Bound rom` is the goal: on a console with this cartridge, whatever was in memory at
+-- power-on and whatever the players, the switches and the other chips do, no picture shows
+-- a car over the line with a time below 5.57 and no disqualification.
+-- `Lift rom` says that the cartridge's code does what Frame.antt says, picture by picture.
+-- `GameHalf` is proved: the bound for every cartridge that the lift holds for. The lift is
+-- proved for a cartridge by the checkers of src/lift.rt and src/play.rt, and `Lowest` is the
+-- contract of `lowest` in src/lowest.rt.
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, cond, false, leb, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_or
+from Rattle.cpu.specs.Step use Bus, pins13, run
+from Rattle.cpu.types use Cpu
+from Rattle.dragster.types use frame-Car as Car, frame-Game as Game, frame-Input as Input
+from Rattle.dragster.specs.Atari use Atari, atari
+from Rattle.dragster.specs.Frame use byte, car, frame, power_on, view
+
+-- ---- The console
+
+abbrev pub machine : List ℕ → (ℕ → ℕ) → Bus Atari
+machine rom world = pins13 Atari (atari rom world)
+
+-- The machine after n instructions, and the cycles they took; None after an opcode that
+-- the processor's spec does not cover.
+abbrev pub ran : List ℕ → (ℕ → ℕ) → ℕ → Cpu → Atari → Cpu × Atari × Option ℕ
+ran rom world n c b = run Atari (machine rom world) n c b
+
+-- Execution starts where the cartridge's reset vector points.
+abbrev pub vector : List ℕ → ℕ
+vector rom = get_or rom 0x7FC 0 % 256 + get_or rom 0x7FD 0 % 256 * 256
+
+-- The registers hold bytes. Nothing else is asked of them at power-on.
+abbrev pub Wired : Cpu → Type 0
+Wired c = (c.a < 256) × (c.x < 256) × (c.y < 256) × (c.s < 256)
+
+-- Where each picture starts: the top of the game's main loop.
+abbrev pub TOP : ℕ
+TOP = 0xF016
+
+-- ---- What a picture may show
+
+-- Two decimal digits in a byte, and their value.
+abbrev pub Digits : ℕ → Type 0
+Digits b = (b / 16 ≤ 9) × (b % 16 ≤ 9)
+
+abbrev pub decimal : ℕ → ℕ
+decimal b = b / 16 * 10 + b % 16
+
+-- The clock in units of 0.0001 seconds. The picture has its first four digits.
+abbrev pub time : Car → ℕ
+time c = decimal c.high * 10000 + decimal c.mid * 100 + decimal c.low
+
+-- Both bytes that are drawn hold $AA, which draws as blanks: no time is shown.
+abbrev pub Blank : Car → Type 0
+Blank c = (c.high ≡ 0xAA) × (c.mid ≡ 0xAA)
+
+-- A car that is over the line and not disqualified shows no time at all, or decimal digits
+-- that read 5.57 or more.
+abbrev pub Safe : Car → Type 0
+Safe c = c.out ≡ 0 → 0x61 ≤ c.far → Blank c ⊎ (Digits c.high × Digits c.mid × Digits c.low × (55778 ≤ time c))
+
+-- ---- The theorem
+
+-- From power-on with any RAM, any registers and any `world`, after any number of
+-- instructions: the processor has met no opcode outside its spec, and if it is at the top
+-- of a picture then both cars are safe.
+abbrev pub Bound : List ℕ → Type 0
+Bound rom =
+  (world ram0 : ℕ → ℕ) (c0 : Cpu) → c0.pc ≡ vector rom → Wired c0 → (n : ℕ) →
+  ((cycles : ℕ) × ((ran rom world n c0 (record { ram = ram0; heard = 0 })).2 ≡ Some cycles))
+  × ((ran rom world n c0 (record { ram = ram0; heard = 0 })).0.pc ≡ TOP
+      → Safe (car (ran rom world n c0 (record { ram = ram0; heard = 0 })).1.ram 0)
+      × Safe (car (ran rom world n c0 (record { ram = ram0; heard = 0 })).1.ram 1))
+
+-- The bound is exact if some play shows 5.57: a car over the line, not disqualified, with
+-- the clock at 05 57 78. `met` in src/met.rt proves it of a cartridge by running it.
+abbrev pub Met : List ℕ → Type 0
+Met rom =
+  (world : ℕ → ℕ) × (ram0 : ℕ → ℕ) × (c0 : Cpu) × (n : ℕ) × (x : ℕ)
+  × (c0.pc ≡ vector rom) × Wired c0 × (x < 2)
+  × ((ran rom world n c0 (record { ram = ram0; heard = 0 })).0.pc ≡ TOP)
+  × ((car (ran rom world n c0 (record { ram = ram0; heard = 0 })).1.ram x).out ≡ 0)
+  × (0x61 ≤ (car (ran rom world n c0 (record { ram = ram0; heard = 0 })).1.ram x).far)
+  × ((car (ran rom world n c0 (record { ram = ram0; heard = 0 })).1.ram x).high ≡ 0x05)
+  × ((car (ran rom world n c0 (record { ram = ram0; heard = 0 })).1.ram x).mid ≡ 0x57)
+  × ((car (ran rom world n c0 (record { ram = ram0; heard = 0 })).1.ram x).low ≡ 0x78)
+
+-- 5.57 is the lowest time that the cartridge can show: no play shows less, and one shows it.
+abbrev pub Lowest : List ℕ → Type 0
+Lowest rom = Bound rom × Met rom
+
+-- ---- The lift: what a checker has to prove of a cartridge's code
+
+-- The machine at the top of a picture. It is all that the lift may assume of the
+-- processor, and has to show again at the next picture.
+abbrev pub At : Cpu → Atari → Type 0
+At c b =
+  (c.pc ≡ TOP) × (c.s ≡ 0xFF) × (c.decimal ≡ false) × (c.a < 256) × (c.x < 256) × (c.y < 256)
+  × (byte b.ram 0x8F ≤ 1)
+
+-- What the game keeps true of its own bytes. The lift may assume it of the frame's start.
+abbrev pub TidyCar : Car → Type 0
+TidyCar c = (c.tach ≤ 31) × (c.off ≡ 0 → (c.gear % 128 ≤ 4) × (c.shift ≡ cond (leb 128 c.gear) 0 4))
+
+abbrev pub Tidy : Game → Type 0
+Tidy g = (g.game ≤ 1) × (g.wait ≤ 0x9F) × (g.chance ≢ 0) × TidyCar g.one × TidyCar g.two
+
+-- After n instructions the processor is inside its spec and not at the top of a picture.
+abbrev pub Between : List ℕ → (ℕ → ℕ) → Cpu → Atari → ℕ → Type 0
+Between rom world c b n =
+  (cycles : ℕ) × ((ran rom world n c b).2 ≡ Some cycles) × ((ran rom world n c b).0.pc ≢ TOP)
+
+-- Within n instructions, and after at least one, the machine was in a state that `Then` holds of.
+abbrev pub Reached : List ℕ → (ℕ → ℕ) → Cpu → Atari → ℕ → (Cpu → Atari → Type 0) → Type 0
+Reached rom world c b n Then =
+  (k : ℕ) × (0 < k) × (k ≤ n) × (cycles : ℕ) × ((ran rom world k c b).2 ≡ Some cycles)
+  × Then (ran rom world k c b).0 (ran rom world k c b).1
+
+-- Power-on leads to the first picture, with the game's bytes as `power_on` has them. It
+-- need not get there within n instructions, or ever: a wait on the timer may not end.
+abbrev pub Boots : List ℕ → Type 0
+Boots rom =
+  (world ram0 : ℕ → ℕ) (c0 : Cpu) → c0.pc ≡ vector rom → Wired c0 → (n : ℕ) →
+  Between rom world c0 (record { ram = ram0; heard = 0 }) n
+  ⊎ Reached rom world c0 (record { ram = ram0; heard = 0 }) n (λ c b. At c b × (view b.ram ≡ power_on))
+
+-- Each picture leads to the next, and in between the game's bytes change as `frame` says,
+-- for some bytes read from outside.
+abbrev pub Frames : List ℕ → Type 0
+Frames rom =
+  (world : ℕ → ℕ) (c : Cpu) (b : Atari) → At c b → Tidy (view b.ram) → (n : ℕ) →
+  (n ≡ 0) ⊎ (Between rom world c b n
+  ⊎ Reached rom world c b n (λ c' b'. At c' b' × ((i : Input) × (view b'.ram ≡ frame (view b.ram) i))))
+
+abbrev pub Lift : List ℕ → Type 0
+Lift rom = Boots rom × Frames rom
+
+-- ---- The lift in two parts: the picture, and the game's code after it
+
+-- Where the game's code starts, once the picture is drawn.
+abbrev pub DRAWN : ℕ
+DRAWN = 0xF226
+
+abbrev pub Drawn : Cpu → Atari → Type 0
+Drawn c b = (c.pc ≡ DRAWN) × (c.s ≡ 0xFF) × (c.decimal ≡ false) × (c.a < 256) × (c.x < 256) × (c.y < 256)
+
+-- Drawing the picture changes none of the game's bytes.
+abbrev pub Draws : List ℕ → Type 0
+Draws rom =
+  (world : ℕ → ℕ) (c : Cpu) (b : Atari) → At c b → (n : ℕ) →
+  (n ≡ 0) ⊎ (Between rom world c b n
+  ⊎ Reached rom world c b n (λ c' b'. Drawn c' b' × (view b'.ram ≡ view b.ram)))
+
+-- From there the game's code changes its bytes as `frame` says, and comes back to the top.
+abbrev pub Plays : List ℕ → Type 0
+Plays rom =
+  (world : ℕ → ℕ) (c : Cpu) (b : Atari) → Drawn c b → Tidy (view b.ram) → (n : ℕ) →
+  Between rom world c b n
+  ⊎ Reached rom world c b n (λ c' b'. At c' b' × ((i : Input) × (view b'.ram ≡ frame (view b.ram) i)))
+
+-- ---- The game half: proved for every cartridge
+
+abbrev pub GameHalf : Type 0
+GameHalf = (rom : List ℕ) → Lift rom → Bound rom

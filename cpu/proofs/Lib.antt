@@ -1,0 +1,10 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Bits
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.cpu.crate.proofs.Bits use
+    high_digit, mask13, mask4, mask8, test1, test128, test2, test4, test64, test8, word_or, wrong_sign
+
+pub ruleset default_tactic = (auto, mask4, mask8, mask13, test1, test2, test4, test8, test64, test128, high_digit, word_or, wrong_sign)

@@ -1,0 +1,250 @@
+-- One turn of one car, in each state that the game can leave it in.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, None, Option, Some, cond, eqb, false, inl, inr, leb, ltb, not, refl, true, ℕ,
+    ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌||◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.dragster.types use frame-Car as Car, frame-Input as Input, search-State as State
+from Rattle.dragster.specs.Bound use Blank, Digits, time
+from Rattle.dragster.specs.Rules use
+    FINISH, after, best, ceiling, drive, gear as next_gear, revs, speed as next_speed, tach as next_tach, turn, worth
+from Rattle.dragster.specs.Frame use before, clocked, engine, gas, high_sum, shifted, steered, stopped, stops
+from Rattle.dragster.crate.proofs.Car use
+    Base, base-drove, before-rest, drove, drove-out, steered-shape, turn-rest
+from Rattle.dragster.crate.proofs.Clock use Ticks, ticks-next, ticks-read
+from Rattle.dragster.crate.proofs.Pick use at-least, below, either, skipped, taken, under, zero-is, zero-not
+from Rattle.dragster.crate.proofs.Runs use after-le
+from Rattle.dragster.crate.proofs.Turn use Fit, held, rules, turn-blown, turn-fields
+
+-- ---- The states of a car that is not disqualified
+
+-- During the countdown: at rest on the line, in neutral.
+abbrev pub Waiting : Car → Type 0
+Waiting c = (c.off ≡ 0) × (c.gear % 128 ≡ 0) × (c.speed ≡ 0) × (c.far ≡ 0) × (c.part ≡ 0) × (c.blown ≡ 0)
+
+-- After k turns and a distance d, no play gets the car over the line by its turn 166.
+abbrev pub Ahead : ℕ → ℕ → State → Type 0
+Ahead k d s = (m : ℕ) → k + m ≤ 166 → d + best m s < FINISH
+
+-- In the race: short of the line, and while the game is awake the clock counts the car's
+-- turns and the rules say how far it can still get.
+abbrev pub Racing : ℕ → ℕ → Car → Type 0
+Racing idle p c = (c.blown ≡ 0) × (c.far ≤ 0x60)
+  × (idle < 128 → (k : ℕ) × Ticks k c × Ahead k (c.far * 256 + c.part) (rules p c))
+
+-- Switched off: short of the line, or showing no time, or showing 5.57 or more.
+abbrev pub Done : Car → Type 0
+Done c = (c.far ≤ 0x60) ⊎ (Blank c ⊎ (Digits c.high × Digits c.mid × Digits c.low × (55778 ≤ time c)))
+
+abbrev pub Raced : ℕ → ℕ → Car → Type 0
+Raced idle p c = (c.off ≡ 0 → Racing idle p c) × (0 < c.off → Done c)
+
+-- Every car, on phase p of the frame counter.
+abbrev pub Fair : ℕ → ℕ → ℕ → Car → Type 0
+Fair wait idle p c = Base c × (c.out ≡ 0 → (0 < wait → Waiting c) × (wait ≡ 0 → Raced idle p c))
+
+-- ---- A turn of the rules
+
+abbrev pub state : ℕ → ℕ → Bool → ℕ → ℕ → State
+state frame gear clutch speed tach = record { frame = frame; gear = gear; clutch = clutch; speed = speed; tach = tach }
+
+same-state : (f g g' : ℕ) (c c' : Bool) (v v' t t' : ℕ) → g ≡ g' → c ≡ c' → v ≡ v' → t ≡ t'
+  → state f g c v t ≡ state f g' c' v' t'
+same-state f g g' c c' v v' t t' eg ec ev et = grind_qf
+
+ahead-step : (s : State) (gas clutch : Bool) (k d : ℕ) → revs s gas < 32 → Ahead k d s
+  → Ahead (k + 1) (d + s.speed)
+      (state ((s.frame + 1) % 8) (next_gear s clutch) clutch
+        (next_speed (drive s) s.speed (ceiling (drive s) (revs s gas)))
+        (next_tach (drive s) s.speed (ceiling (drive s) (revs s gas)) (revs s gas)))
+ahead-step s gas clutch k d low ahead m room =
+  let next = state ((s.frame + 1) % 8) (next_gear s clutch) clutch
+    (next_speed (drive s) s.speed (ceiling (drive s) (revs s gas)))
+    (next_tach (drive s) s.speed (ceiling (drive s) (revs s gas)) (revs s gas)) in
+  let there : after (best m) s gas clutch ≡ best m next =
+    ap (λ b. worth (best m) (cond b None (Some next))) (under 32 (revs s gas) low) in
+  let far : d + turn (best m) s < FINISH = ahead (suc m) (omega only room) in
+  omega only (far, after-le (best m) s gas clutch, there)
+
+-- The engine and the clutch of a car in the race, after the clock and the distance.
+raced-turn : (p count w stick : ℕ) (i : Input) (c : Car) (k d : ℕ) → Fit c → (p + 1) % 8 ≡ count / 2 % 8
+  → Ahead k d (rules p c) → (shifted w stick (engine count i c)).out ≡ 0
+  → ((shifted w stick (engine count i c)).blown ≡ 0)
+  × Ahead (k + 1) (d + c.speed) (rules ((p + 1) % 8) (shifted w stick (engine count i c)))
+raced-turn p count w stick i c k d fit beat ahead clean =
+  let e = shifted w stick (engine count i c) in
+  let s = rules p c in
+  elim (either (leb 32 (revs s (gas count i c)))) [
+    inl over ↦
+      absurd (omega only (turn-blown p count w stick i c fit beat (at-least 32 (revs s (gas count i c)) over), clean))
+  | inr low ↦
+      let small = below 32 (revs s (gas count i c)) low in
+      let f = turn-fields p count w stick i c fit beat small in
+      let same = same-state ((p + 1) % 8)
+        (next_gear s (held stick)) (e.gear % 128) (held stick) (leb 128 e.gear)
+        (next_speed (drive s) c.speed (ceiling (drive s) (revs s (gas count i c)))) e.speed
+        (next_tach (drive s) c.speed (ceiling (drive s) (revs s (gas count i c))) (revs s (gas count i c))) e.tach
+        (sym f.0) (sym f.1) (sym f.2) (sym f.3) in
+      let whole : e.blown ≡ 0 = grind_qf only (clean, fit.5) in
+      ( whole
+      , subst (λ t. Ahead (k + 1) (d + c.speed) t) same (ahead-step s (gas count i c) (held stick) k d small ahead) )
+  ]
+
+-- ---- The clock and the distance of a car in the race
+
+abbrev Moved : ℕ → Car → Car → Type 0
+Moved k c b = Ticks (k + 1) b × (b.far * 256 + b.part ≡ c.far * 256 + c.part + c.speed) × (c.speed ≡ 0 → b.far ≡ c.far)
+
+before-race : (c : Car) (k : ℕ) → c.off ≡ 0 → high_sum c < 256 → Ticks k c → c.part < 256 → c.speed < 256
+  → c.far ≤ 0x60 → Moved k c (before 0 c)
+before-race c k on room ticks small fast near =
+  let b = before 0 c in
+  let next = ticks-next k c ticks room in
+  let high : b.high ≡ (clocked c).high = grind_qf only (on, room) in
+  let mid : b.mid ≡ (clocked c).mid = grind_qf only (on, room) in
+  let low : b.low ≡ (clocked c).low = grind_qf only (on, room) in
+  ( (next.0, high ∙ next.1, mid ∙ next.2, low ∙ next.3)
+  , grind_qf only (on, room, small, fast, near)
+  , λ still. grind_qf only (on, still) )
+
+-- Why a car in the race is stopped, and what follows when it is not.
+stopped-why : (off speed sum far : ℕ) → off ≡ 0
+  → (not (eqb off 0) || (eqb 0 0 && leb 256 sum) || (not (eqb speed 0) && ltb 0x60 far)) ≡ true
+  → (256 ≤ sum) ⊎ ((sum < 256) × (0x61 ≤ far))
+stopped-why off speed sum far on halt =
+  elim (either (leb 256 sum)) [
+    inl full ↦ inl (at-least 256 sum full)
+  | inr room ↦ inr (below 256 sum room, grind_qf only (on, halt, room))
+  ]
+
+went-why : (off speed sum far : ℕ)
+  → (not (eqb off 0) || (eqb 0 0 && leb 256 sum) || (not (eqb speed 0) && ltb 0x60 far)) ≡ false
+  → (sum < 256) × ((speed ≡ 0) ⊎ (far ≤ 0x60))
+went-why off speed sum far goes =
+  ( grind_qf only goes
+  , elim (either (eqb speed 0)) [
+      inl still ↦ inl (zero-is speed still)
+    | inr moving ↦ inr (grind_qf only (goes, moving))
+    ] )
+
+-- ---- A turn in the race
+
+pub raced : (game count chance : ℕ) (i : Input) (stick p idle idle' : ℕ) (c : Car)
+  → (p + 1) % 8 ≡ count / 2 % 8 → idle < 128 → Base c → c.off ≡ 0 → Racing idle p c
+  → (drove 0 game count chance i stick c).out ≡ 0
+  → Raced idle' ((p + 1) % 8) (drove 0 game count chance i stick c)
+raced game count chance i stick p idle idle' c beat awake base on racing clean =
+  let race = racing.2 awake in
+  let k = race.0 in
+  let d = c.far * 256 + c.part in
+  let b = before 0 c in
+  let e = shifted 0 stick (engine count i b) in
+  let go = steered game count chance stick e in
+  let rest = before-rest 0 c in
+  let finish : FINISH ≡ 24832 = refl in
+  elim (either (stops 0 c)) [
+    inl halt ↦
+      subst (Raced idle' ((p + 1) % 8)) (sym (taken (stops 0 c) (stopped b) go halt))
+        ( λ still. absurd (omega only still)
+        , λ off.
+            elim (stopped-why c.off c.speed (high_sum c) (before 0 c).far on halt) [
+              inl full ↦ inl (grind_qf only (on, full, racing.1))
+            | inr over ↦
+                let moved = before-race c k on over.0 race.1 base.3 base.2 racing.1 in
+                let read = ticks-read (k + 1) b moved.0 in
+                elim (either (leb (k + 1) 166)) [
+                  inl early ↦
+                    let far : d + turn (best zero) (rules p c) < FINISH =
+                      race.2 (suc zero) (omega only (at-least (k + 1) 166 early)) in
+                    absurd (omega only (far, after-le (best zero) (rules p c) false false, moved.1, over.1, finish))
+                | inr late ↦
+                    inr (inr (read.0, read.1, read.2, omega only (read.3, below (k + 1) 166 late)))
+                ]
+            ] )
+  | inr goes ↦
+      let why = went-why c.off c.speed (high_sum c) (before 0 c).far goes in
+      let moved = before-race c k on why.0 race.1 base.3 base.2 racing.1 in
+      let ticks = moved.0 in
+      let near : b.far ≤ 0x60 =
+        elim why.1 [ inl still ↦ omega only (moved.2 still, racing.1) | inr short ↦ short ] in
+      let tidy = base.4 on in
+      let fit : Fit b =
+        ( omega only (rest.0, base.0), omega only (rest.1, tidy.0), omega only (rest.1, base.1)
+        , omega only (rest.2, base.2), grind_qf only (rest.1, rest.3, tidy.1), rest.4 ∙ racing.0 ) in
+      let ahead : Ahead k d (rules p b) =
+        subst (Ahead k d)
+          (same-state p (c.gear % 128) (b.gear % 128) (leb 128 c.gear) (leb 128 b.gear) c.speed b.speed c.tach b.tach
+            (ap (λ g. g % 128) (sym rest.1)) (ap (λ g. leb 128 g) (sym rest.1)) (sym rest.2) (sym rest.0))
+          race.2 in
+      let shape = steered-shape game count chance stick e in
+      let path = skipped (stops 0 c) (stopped b) go goes ∙ shape.2 in
+      let turned = raced-turn p count 0 stick i b k d fit beat ahead (subst (λ r. r.out ≡ 0) path clean) in
+      let same = turn-rest 0 count stick i b in
+      let total : d + b.speed ≡ e.far * 256 + e.part = omega only (moved.1, same.0, same.1, rest.2) in
+      subst (Raced idle' ((p + 1) % 8)) (sym path)
+        ( λ still.
+            ( turned.0, omega only (same.0, near)
+            , λ woke.
+                ( k + 1, (ticks.0, same.2 ∙ ticks.1, same.3 ∙ ticks.2, same.4 ∙ ticks.3)
+                , subst (λ far. Ahead (k + 1) far (rules ((p + 1) % 8) e)) total turned.1 ) )
+        , λ off. absurd (omega only (off, same.5, rest.5, on)) )
+  ]
+
+-- ---- A turn during the countdown
+
+stays : (w off speed : ℕ) (x y : Bool) → 0 < w → off ≡ 0 → speed ≡ 0
+  → (not (eqb off 0) || (eqb w 0 && x) || (not (eqb speed 0) && y)) ≡ false
+stays w off speed x y wait on still = grind_qf
+
+waited-turn : (w count stick : ℕ) (i : Input) (c : Car) → Waiting c → c.gear < 256
+  → (shifted w stick (engine count i c)).out ≡ 0 → 0 < w → Waiting (shifted w stick (engine count i c))
+waited-turn w count stick i c waiting byte clean wait =
+  (grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf)
+
+pub waited : (w game count chance : ℕ) (i : Input) (stick : ℕ) (c : Car) → 0 < w → Base c → Waiting c
+  → (drove w game count chance i stick c).out ≡ 0 → Waiting (drove w game count chance i stick c)
+waited w game count chance i stick c wait base waiting clean =
+  let b = before w c in
+  let turn_of : Car → Car = λ r. steered game count chance stick (shifted w stick (engine count i r)) in
+  let same : b ≡ c = grind_qf only (wait, waiting) in
+  let shape = steered-shape game count chance stick (shifted w stick (engine count i c)) in
+  let goes = stays w c.off c.speed (leb 256 (high_sum c)) (ltb 0x60 (before w c).far) wait waiting.0 waiting.2 in
+  let path = skipped (stops w c) (stopped b) (turn_of b) goes ∙ (ap turn_of same ∙ shape.2) in
+  subst Waiting (sym path)
+    (waited-turn w count stick i c waiting base.1 (subst (λ r. r.out ≡ 0) path clean) wait)
+
+-- ---- A car that is switched off stays as it is
+
+halts : (off : ℕ) (x y : Bool) → 0 < off → (not (eqb off 0) || x || y) ≡ true
+halts off x y is_off = grind_qf
+
+pub parked : (w game count chance : ℕ) (i : Input) (stick : ℕ) (c : Car) → 0 < c.off
+  → drove w game count chance i stick c ≡ record c { off = 1; tach = 0 }
+parked w game count chance i stick c off =
+  let b = before w c in
+  let same : b ≡ c = grind_qf only off in
+  taken (stops w c) (stopped b) (steered game count chance stick (shifted w stick (engine count i b)))
+      (halts c.off (eqb w 0 && leb 256 (high_sum c)) (not (eqb c.speed 0) && ltb 0x60 (before w c).far) off)
+    ∙ ap stopped same
+
+-- ---- Any turn of any car
+
+pub fair-drove : (w game count chance : ℕ) (i : Input) (stick p idle idle' : ℕ) (c : Car)
+  → (p + 1) % 8 ≡ count / 2 % 8 → idle < 128 → Fair w idle p c
+  → Fair w idle' ((p + 1) % 8) (drove w game count chance i stick c)
+fair-drove w game count chance i stick p idle idle' c beat awake fair =
+  ( base-drove w game count chance i stick c fair.0
+  , λ clean.
+      let was = fair.1 (drove-out w game count chance i stick c clean) in
+      ( λ wait. waited w game count chance i stick c wait fair.0 (was.0 wait) clean
+      , λ race.
+          subst (λ t. Raced idle' ((p + 1) % 8) (drove t game count chance i stick c)) (sym race)
+            (elim (either (eqb c.off 0)) [
+              inl on ↦
+                raced game count chance i stick p idle idle' c beat awake fair.0 (zero-is c.off on)
+                  ((was.1 race).0 (zero-is c.off on))
+                  (subst (λ t. (drove t game count chance i stick c).out ≡ 0) race clean)
+            | inr off ↦
+                subst (Raced idle' ((p + 1) % 8)) (sym (parked 0 game count chance i stick c (zero-not c.off off)))
+                  (λ still. absurd (omega only still), λ still. (was.1 race).1 (zero-not c.off off))
+            ]) ) )

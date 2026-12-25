@@ -1,0 +1,362 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Runs
+pub mod Table
+pub mod Turn
+pub mod Clock
+pub mod Race
+pub mod Kept
+pub mod Bound
+pub mod Pick
+pub mod Car
+pub mod Sound
+pub mod Walk
+pub mod Boots
+pub mod Draws
+pub mod Tape
+pub mod Hops
+pub mod Plays
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    None, Option, Some, [], false, inl, inr, length, ltb, max, refl, true, ℕ, ◌++◌, ◌∷◌, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌,
+    ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, get_or-set-ne, get_or-set_same, length-append, lengths
+from std.Path use ap, fun_ext, subst, sym, ◌∙◌
+from Rattle.dragster.crate.needs use
+    play-blocks-loop-k-preserved-goal, play-sweep-loop-v-preserved-goal, play-sweep1-loop-v-preserved-goal,
+    play-sweep2-loop-v-preserved-goal,
+    lowest-accepts-returns-goal,
+    met-go-loop-i-preserved-goal, met-impl-Bus-for-Tape-write-returns-goal, met-met-returns-goal,
+    lift-boot_good-loop-j-preserved-goal, lift-boots-returns-goal, lift-draws-returns-goal, lift-closed-loop-k-preserved-goal, lift-closed-returns-goal,
+    search-bound-returns-clause-game-goal,
+    search-extend-loop-i-preserved-goal, search-extend-overflow_add-speed-goal,
+    search-fewest_turns-extend-table-requires-clause-room-goal, search-fewest_turns-loop-turns-preserved-goal,
+    search-fewest_turns-returns-clause-fastest-goal, search-fewest_turns-returns-clause-none-goal,
+    search-fewest_turns-returns-then-finishes-clause-fastest-goal,
+    search-finishes-returns-then-table-ge24832-clause-yes-goal
+from Rattle.dragster.crate.proofs.Bound use game-half, slow
+from Rattle.dragster.crate.proofs.Runs use fastest, none_within
+from Rattle.dragster.crate.proofs.Table use best-bound, lost, pushed, step-valid, turn-bound, turn-same, won
+from Rattle.dragster.types use lift-State, Byte, Lost
+from Rattle.dragster.specs use Good, Shut, Under, blank, vector
+from Rattle.dragster.specs.Blocks use Case, Swept
+from Rattle.cpu.specs.Step use pins13, run, step
+from Rattle.dragster.specs.Atari use written
+from Rattle.dragster.specs.Tape use Deck, deck
+from Rattle.dragster.specs.Frame use car, view
+from Rattle.dragster.crate.proofs.Tape use met-from, more
+from Rattle.dragster.crate.proofs.Boots use boots-from
+from Rattle.dragster.crate.proofs.Draws use draws-from, lift-from
+from Rattle.dragster.crate.proofs.Plays use plays-from
+from Rattle.dragster.specs use Fastest, NoneWithin, State, best, index, look, turn
+
+from Rattle.core.specs.Lemmas.Auto use with_elements
+pub from Rattle.core.specs.Lemmas.Auto use with_elements as default_tactic
+
+-- What `extend` adds to its table is one turn of what the old table says.
+pub search-extend-overflow_add-speed {𝓁} : search-extend-overflow_add-speed-goal {𝓁}
+search-extend-overflow_add-speed known =
+  let s = known.state-s.result in
+  let sum : s.speed + known.larger.result ≡ turn (look known.args.table.now) s =
+    grind_qf only
+      ( known.larger.ensures.value, known.larger-coast.ensures.value, known.larger-gas.ensures.value
+      , known.after.ensures.value, known.after-2.ensures.value, known.after-3.ensures.value, known.after-4.ensures.value ) in
+  omega only (sum, turn-bound (look known.args.table.now) 60000 known.requires.room s known.state-s.ensures.valid)
+
+pub search-extend-loop-i-preserved {𝓁} : search-extend-loop-i-preserved-goal {𝓁}
+search-extend-loop-i-preserved known =
+  let s = known.state-s.result in
+  let old = look known.args.table.now in
+  let len : length known.loop-i.new ≡ known.loop-i.i = known.loop-i.invariant.1 in
+  let place : index s ≡ known.loop-i.i = known.state-s.ensures.place in
+  let sum : s.speed + known.larger.result ≡ turn old s =
+    grind_qf only
+      ( known.larger.ensures.value, known.larger-coast.ensures.value, known.larger-gas.ensures.value
+      , known.after.ensures.value, known.after-2.ensures.value, known.after-3.ensures.value, known.after-4.ensures.value ) in
+  let new : known.borrow-push.new ≡ known.loop-i.new ++ [ turn old s ] =
+    known.push.ensures.value ∙ ap (λ v. known.loop-i.new ++ [ v ]) sum in
+  let grown : length known.borrow-push.new ≡ known.loop-i.i + 1 =
+    ap length new ∙ (length-append known.loop-i.new [ turn old s ] ∙ ap (λ k. k + 1) len) in
+  ( omega only (known.i.is, known.loop-i-test.is)
+  , grown ∙ sym known.i.is
+  , λ t valid inside.
+      ap (λ table. look table t) new
+      ∙ pushed known.loop-i.new s (turn old) known.state-s.ensures.valid (len ∙ sym place)
+          (λ u valid_u lt. known.loop-i.invariant.2 u valid_u (omega only (lt, len)))
+          t valid (omega only (inside, known.i.is, len)) )
+
+pub search-finishes-returns-then-table-ge24832-clause-yes {𝓁} : search-finishes-returns-then-table-ge24832-clause-yes-goal {𝓁}
+search-finishes-returns-then-table-ge24832-clause-yes known _ =
+  ( record { frame = known.loop-k.k % 8; gear = 0; clutch = ltb known.loop-k.k 256; speed = 0; tach = known.loop-k.k / 8 % 32 }
+  , (omega, refl, refl, omega)
+  , grind (with_elements, known.element-table.is, known.if-table-ge24832.is, known.index.ensures.place) )
+
+-- `finishes` and `extend` read a slice of the vector, which has the same numbers.
+pub search-fewest_turns-returns-then-finishes-clause-fastest {𝓁} : search-fewest_turns-returns-then-finishes-clause-fastest-goal {𝓁}
+search-fewest_turns-returns-then-finishes-clause-fastest known n e =
+  let inv = known.loop-turns.invariant in
+  let same : known.loop-turns.table ≡ known.deref.result.now = grind_qf only (known.deref.ensures.value) in
+  let turns : known.loop-turns.turns ≡ n = grind_qf only e in
+  subst Fastest turns
+    (fastest known.loop-turns.turns
+      (won known.loop-turns.turns known.deref.result.now
+        (λ s valid. subst (λ table. look table s ≡ best known.loop-turns.turns s) same (inv.2 s valid))
+        (known.finishes.ensures.yes known.if-finishes.is))
+      inv.3)
+
+pub search-fewest_turns-extend-table-requires-clause-room {𝓁} : search-fewest_turns-extend-table-requires-clause-room-goal {𝓁}
+search-fewest_turns-extend-table-requires-clause-room known s valid =
+  let inv = known.loop-turns.invariant in
+  let same : known.loop-turns.table ≡ known.deref-2.result.now = grind_qf only (known.deref-2.ensures.value) in
+  let value : look known.deref-2.result.now s ≡ best known.loop-turns.turns s =
+    subst (λ table. look table s ≡ best known.loop-turns.turns s) same (inv.2 s valid) in
+  omega only (value, best-bound known.loop-turns.turns s valid, known.loop-turns-test.is, known.requires)
+
+pub search-fewest_turns-loop-turns-preserved {𝓁} : search-fewest_turns-loop-turns-preserved-goal {𝓁}
+search-fewest_turns-loop-turns-preserved known =
+  let n = known.loop-turns.turns in
+  let inv = known.loop-turns.invariant in
+  let next : known.turns.result ≡ suc n = omega only known.turns.is in
+  let same : known.loop-turns.table ≡ known.deref.result.now = grind_qf only (known.deref.ensures.value) in
+  let same-2 : known.loop-turns.table ≡ known.deref-2.result.now = grind_qf only (known.deref-2.ensures.value) in
+  ( omega only (known.turns.is, known.loop-turns-test.is)
+  , known.extend-table.ensures.size
+  , λ s valid.
+      known.extend-table.ensures.turn s valid
+      ∙ (turn-same (look known.deref-2.result.now) (best n)
+          (λ t valid_t. subst (λ table. look table t ≡ best n t) same-2 (inv.2 t valid_t)) s valid
+      ∙ ap (λ m. best m s) (sym next))
+  , λ k s small start.
+      lost n known.deref.result.now
+        (λ t valid. subst (λ table. look table t ≡ best n t) same (inv.2 t valid))
+        (known.finishes.ensures.no known.if-finishes.is) inv.3 k s (omega only (small, next)) start )
+
+pub search-fewest_turns-returns-clause-fastest {𝓁} : search-fewest_turns-returns-clause-fastest-goal {𝓁}
+search-fewest_turns-returns-clause-fastest known n e =
+  let inv = known.loop-turns.invariant in
+  let same : known.loop-turns.table ≡ known.deref-3.result.now = grind_qf only (known.deref-3.ensures.value) in
+  elim known.if-finishes-2.branch [
+    inl way ↦
+      let turns : known.loop-turns.turns ≡ n = grind_qf only (e, way.value-is) in
+      subst Fastest turns
+        (fastest known.loop-turns.turns
+          (won known.loop-turns.turns known.deref-3.result.now
+            (λ s valid. subst (λ table. look table s ≡ best known.loop-turns.turns s) same (inv.2 s valid))
+            (known.finishes-2.ensures.yes way.if-finishes-2.is))
+          inv.3)
+  | inr way ↦ absurd (grind_qf only (e, way.value-is))
+  ]
+
+pub search-fewest_turns-returns-clause-none {𝓁} : search-fewest_turns-returns-clause-none-goal {𝓁}
+search-fewest_turns-returns-clause-none known e =
+  let n = known.loop-turns.turns in
+  let inv = known.loop-turns.invariant in
+  let same : known.loop-turns.table ≡ known.deref-3.result.now = grind_qf only (known.deref-3.ensures.value) in
+  let done : n ≡ known.args.limit = omega only (inv.0, known.loop-turns-test.is) in
+  elim known.if-finishes-2.branch [
+    inl way ↦ absurd (grind_qf only (e, way.value-is))
+  | inr way ↦
+      subst NoneWithin done
+        (none_within n
+          (lost n known.deref-3.result.now
+            (λ s valid. subst (λ table. look table s ≡ best n s) same (inv.2 s valid))
+            (known.finishes-2.ensures.no way.if-finishes-2.is) inv.3))
+  ]
+
+-- The game half of the theorem about the cartridge, from the search's answer.
+pub search-bound-returns-clause-game {𝓁} : search-bound-returns-clause-game-goal {𝓁}
+search-bound-returns-clause-game known found = game-half (slow (known.fewest_turns.ensures.fastest 167 found))
+
+-- ---- The lift's checker
+
+-- The bytes read out of a state so far are its cells.
+pub lift-boot_good-loop-j-preserved {𝓁} : lift-boot_good-loop-j-preserved-goal {𝓁}
+lift-boot_good-loop-j-preserved known =
+  let ram = known.args.s.now.ram in
+  let j = known.loop-j.j in
+  let v = known.in-Byte.field-0 in
+  let new : known.borrow-push.new ≡ known.loop-j.bytes ++ [ v ] = known.push.ensures.value in
+  let len : length known.loop-j.bytes ≡ j = known.loop-j.invariant.1 in
+  let inside : j < length ram = omega only (known.ranges.s-ram-length, known.loop-j-test.is) in
+  let cell : get_or ram j Lost ≡ Byte v =
+    grind_qf only (get_elem?-eq-get_or ram Lost inside, known.element-s-ram.is, known.in-Byte.is) in
+  ( omega only (known.j.is, known.loop-j-test.is)
+  , grind (lengths, new, len, known.j.is)
+  , λ i lt.
+      let cases : (i < j) ⊎ (i ≡ j) = omega only (lt, known.j.is) in
+      elim cases [
+        inl before ↦ grind (elements, lengths, new, len, before, known.loop-j.invariant.2 i before)
+      | inr here ↦ grind (elements, lengths, new, len, here, cell)
+      ] )
+
+-- Every state of the set so far is shut.
+pub lift-closed-loop-k-preserved {𝓁} : lift-closed-loop-k-preserved-goal {𝓁}
+lift-closed-loop-k-preserved known i s lt member =
+  let cases : (i < known.loop-k.k) ⊎ (i ≡ known.loop-k.k) = omega only (lt, known.k.is) in
+  elim cases [
+    inl before ↦ known.loop-k.invariant i s before member
+  | inr here ↦
+      let there : get_elem? known.args.seen.now known.loop-k.k ≡ Some s =
+        subst (λ x. get_elem? known.args.seen.now x ≡ Some s) here member in
+      let same : known.element-seen.value ≡ s = grind_qf only (there, known.element-seen.is) in
+      subst (λ t. Shut known.args.rom.now known.args.seen.now known.args.top known.args.avoid (Good known.args.goal) t)
+        same (known.shut.ensures.value known.if-not-shut.is)
+  ]
+
+pub lift-closed-returns {𝓁} : lift-closed-returns-goal {𝓁}
+lift-closed-returns known _ i s member =
+  let cases : (i < known.loop-k.k) ⊎ (known.loop-k.k ≤ i) = omega in
+  elim cases [
+    inl before ↦ known.loop-k.invariant i s before member
+  | inr after ↦
+      absurd (grind_qf only
+        ( member
+        , get_elem?-eq-none known.args.seen.now {n = i}
+            (omega only (after, known.loop-k-test.is, known.len.ensures.value)) ))
+  ]
+
+-- The set that the search found is closed, so `Boots` holds for the bytes that were given.
+pub lift-boots-returns {𝓁} : lift-boots-returns-goal {𝓁}
+lift-boots-returns known accepted =
+  let got = known.starts.ensures.value accepted in
+  let rom = known.args.rom.now in
+  let pc : known.vector-pc.result ≡ vector rom = known.vector-pc.ensures.value in
+  boots-from rom known.deref.result.now got.0.0 (λ at. known.if-pc-eq61462.is (pc ∙ at)) got.0.1
+    (subst (λ start. Under start got.0.0) (known.blank-start.ensures.value ∙ ap blank pc) got.0.2) got.2
+
+pub lift-draws-returns {𝓁} : lift-draws-returns-goal {𝓁}
+lift-draws-returns known accepted =
+  let got = known.starts.ensures.value accepted in
+  let zero = got.0 in
+  let one = got.1 in
+  draws-from known.args.rom.now known.deref.result.now zero.0 one.1 one.0 zero.1
+    (subst (λ start. Under start zero.0) known.top_state-zero.ensures.value zero.2) one.2
+    (subst (λ start. Under start one.1) known.top_state-one.ensures.value one.3) got.2
+
+-- The three parts that the checker proves, and the search's answer.
+pub lowest-accepts-returns {𝓁} : lowest-accepts-returns-goal {𝓁}
+lowest-accepts-returns known accepted =
+  elim known.match-bound.branch [
+    inl way ↦
+      let turns : way.in-Some.field-0 ≡ 167 = grind_qf only (accepted, way.value-is) in
+      known.bound.ensures.game (way.in-Some.is ∙ ap Some turns) known.args.rom.now
+        (lift-from known.args.rom.now (known.boots.ensures.value known.if-not-boots.is)
+          (known.draws.ensures.value known.if-not-draws.is)
+          (plays-from known.args.rom.now (known.blocks.ensures.value known.if-not-blocks.is)))
+  | inr way ↦ absurd (grind_qf only (accepted, way.value-is))
+  ]
+
+-- ---- The run that shows 5.57 (src/met.rt)
+
+-- A write to the list of RAM is the write that specs/Atari.antt makes to its function.
+pub met-impl-Bus-for-Tape-write-returns {𝓁} : met-impl-Bus-for-Tape-write-returns-goal {𝓁}
+met-impl-Bus-for-Tape-write-returns known =
+  elim known.after-if-addr-eq0.branch [
+    inl way ↦
+      let ram : (λ (k : ℕ). get_or known.after-if-addr-eq0.self-ram k 0)
+          ≡ written (λ k. get_or known.fields_of-self.ram k 0) (known.args.addr % 128) known.args.val =
+        fun_ext (λ k. grind (elements, lengths, get_or-set_same, get_or-set-ne, way.deref_mut.ensures.before,
+          way.deref_mut.ensures.after, way.end-value, way.self-ram-is, way.element-value.is, known.invariant_of-self)) in
+      grind (ram, known.end-self, known.fields_of-self.is, way.if-addr-eq0.is, way.if-addr-eq1.is,
+        way.if-addr-eq0-then-addr-eq1.is)
+  | inr way ↦ grind (known.end-self, known.fields_of-self.is, way.self-ram-is, way.not-then-addr-eq0.branch)
+  ]
+
+pub met-go-loop-i-preserved {𝓁} : met-go-loop-i-preserved-goal {𝓁}
+met-go-loop-i-preserved known =
+  let had = known.loop-i.invariant in
+  let stepped : step Deck (pins13 Deck deck) known.loop-i.cpu known.loop-i.pins
+      ≡ (known.borrow-step_6507-2.new, known.borrow-step_6507.new, Some known.in-Some.field-0) =
+    grind (known.step_6507.ensures.value, known.in-Some.is) in
+  let next = more Deck (pins13 Deck deck) known.loop-i.i known.args.cpu.old known.args.pins.old known.loop-i.cpu
+    known.loop-i.pins had.1.0 had.1.1 known.borrow-step_6507-2.new known.borrow-step_6507.new known.in-Some.field-0
+    stepped in
+  let on : suc known.loop-i.i ≡ known.i.result = omega only known.i.is in
+  ( omega only (known.loop-i-test.is, known.i.is)
+  , ( next.0
+    , subst (λ m. run Deck (pins13 Deck deck) m known.args.cpu.old known.args.pins.old
+        ≡ (known.borrow-step_6507-2.new, known.borrow-step_6507.new, Some next.0)) on next.1 ) )
+
+-- The run was on the bytes given, from their reset vector, and the car read at its end is
+-- the one that `Met` names.
+pub met-met-returns {𝓁} : met-met-returns-goal {𝓁}
+met-met-returns known accepted =
+  elim known.after-if-player-lt2.branch [
+    inl way ↦
+      let went = known.go.ensures.value known.if-not-go.is in
+      let ram : known.borrow-go-2.new.ram ≡ (λ (k : ℕ). get_or known.deref-3.result.now k 0) =
+        grind (elements, known.deref-3.ensures.value, known.fields_of-pins.is, known.fields_of-pins-bus.is) in
+      let seen : known.view-game.result ≡ view known.borrow-go-2.new.ram =
+        known.view-game.ensures.value ∙ ap view (sym ram) in
+      let mine : known.if-player-eq0.car ≡ car known.borrow-go-2.new.ram known.args.player =
+        grind (seen, known.if-player-eq0.branch, way.if-player-lt2.is) in
+      met-from known.args.rom known.args.said known.args.ram _ known.args.steps known.args.player
+        known.borrow-go.new known.borrow-go-2.new went.0
+        (grind (elements, get_elem?-eq-get_or, known.pc.is, known.element-value.is, known.element-value-2.is,
+          known.deref.ensures.value, known.deref-2.ensures.value, known.ranges-value.value, known.ranges-value-2.value))
+        (known.ranges.a, known.ranges.x, known.ranges.y, known.ranges.s)
+        way.if-player-lt2.is
+        went.1
+        known.if-pc-ne61462.is
+        (grind (mine, way.if-out-eq0.is))
+        (grind (mine, way.if-far-ge97.is))
+        (grind (mine, way.if-high-eq5.is))
+        (grind (mine, way.if-mid-eq87.is))
+        (grind (mine, way.if-low-eq120.is))
+  | inr way ↦ absurd (grind_qf only (accepted, way.value-is))
+  ]
+
+-- ---- The blocks of the game's code (src/play.rt)
+
+-- Each loop has tried every value below its counter.
+pub play-sweep2-loop-v-preserved {𝓁} : play-sweep2-loop-v-preserved-goal {𝓁}
+play-sweep2-loop-v-preserved known =
+  ( omega only (known.v.is, known.loop-v-test.is)
+  , λ w2 w3 lt2 lt3.
+      let cases : (w2 < known.loop-v.v) ⊎ (w2 ≡ known.loop-v.v) = omega only (lt2, known.v.is) in
+      elim cases [
+        inl before ↦ known.loop-v.invariant.1 w2 w3 before lt3
+      | inr here ↦
+          subst (λ m. Case known.args.rom.now known.args.k known.args.x known.args.v0 known.args.v1 m w3) (sym here)
+            (known.sweep3.ensures.value known.if-not-sweep3.is w3 lt3)
+      ] )
+
+pub play-sweep1-loop-v-preserved {𝓁} : play-sweep1-loop-v-preserved-goal {𝓁}
+play-sweep1-loop-v-preserved known =
+  ( omega only (known.v.is, known.loop-v-test.is)
+  , λ w1 w2 w3 lt1 lt2 lt3.
+      let cases : (w1 < known.loop-v.v) ⊎ (w1 ≡ known.loop-v.v) = omega only (lt1, known.v.is) in
+      elim cases [
+        inl before ↦ known.loop-v.invariant.1 w1 w2 w3 before lt2 lt3
+      | inr here ↦
+          subst (λ m. Case known.args.rom.now known.args.k known.args.x known.args.v0 m w2 w3) (sym here)
+            (known.sweep2.ensures.value known.if-not-sweep2.is w2 w3 lt2 lt3)
+      ] )
+
+pub play-sweep-loop-v-preserved {𝓁} : play-sweep-loop-v-preserved-goal {𝓁}
+play-sweep-loop-v-preserved known =
+  ( omega only (known.v.is, known.loop-v-test.is)
+  , λ w0 w1 w2 w3 lt0 lt1 lt2 lt3.
+      let cases : (w0 < known.loop-v.v) ⊎ (w0 ≡ known.loop-v.v) = omega only (lt0, known.v.is) in
+      elim cases [
+        inl before ↦ known.loop-v.invariant.1 w0 w1 w2 w3 before lt1 lt2 lt3
+      | inr here ↦
+          subst (λ m. Case known.args.rom.now known.args.k known.args.x m w1 w2 w3) (sym here)
+            (known.sweep1.ensures.value known.if-not-sweep1.is w1 w2 w3 lt1 lt2 lt3)
+      ] )
+
+pub play-blocks-loop-k-preserved {𝓁} : play-blocks-loop-k-preserved-goal {𝓁}
+play-blocks-loop-k-preserved known =
+  ( omega only (known.k.is, known.loop-k-test.is)
+  , λ i lt.
+      let cases : (i < known.loop-k.k) ⊎ (i ≡ known.loop-k.k) = omega only (lt, known.k.is) in
+      elim cases [
+        inl before ↦ known.loop-k.invariant.1 i before
+      | inr here ↦
+          subst (λ m. Swept known.args.rom.now m 0 × Swept known.args.rom.now m 1) (sym here)
+            ( known.sweep.ensures.value known.if-not-sweep.is
+            , known.sweep-else-not-sweep.ensures.value known.if-not-sweep-else-not-sweep.is )
+      ] )

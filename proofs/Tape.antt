@@ -1,0 +1,150 @@
+-- The processor does the same on a deck (specs/Tape.antt) as on the console that the deck
+-- stands for, instruction by instruction: the registers and the cycles are equal, and the
+-- deck after is the one that stands for the console after.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, false, refl, true, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.cpu.specs.Decode use decode
+from Rattle.cpu.specs.Step use After, Bus, Found, exec, find, pins13, run, step
+from Rattle.cpu.types use
+    Cpu, Instr, ReadImm, ReadMem, Store, ModifyMem, ModifyA, OneByte, Branch, Pha, Php, Pla, Plp, Jmp, JmpInd, Jsr,
+    Rts, Rti, Brk, Mode, Zp, ZpX, ZpY, Abs, AbsX, AbsY, IndX, IndY
+from Rattle.dragster.specs.Atari use Atari, atari
+from native.List use get_or
+from Rattle.dragster.specs.Bound use Met, TOP, Wired, machine, ran, vector
+from Rattle.dragster.specs.Frame use car
+from Rattle.dragster.specs.Tape use Deck, answers, deck, wound
+
+-- ---- Any two buses
+
+-- `f` takes a state of one bus to a state of another that reads the same and goes the same way.
+abbrev Maps : (A B : Type 0) → Bus A → Bus B → (A → B) → Type 0
+Maps A B from to f =
+  ((a : A) (addr : ℕ) → to.value (f a) addr ≡ from.value a addr)
+  × ((a : A) (addr : ℕ) → to.after_read (f a) addr ≡ f (from.after_read a addr))
+  × ((a : A) (addr v : ℕ) → to.after_write (f a) addr v ≡ f (from.after_write a addr v))
+
+abbrev FoundSame : {A B : Type 0} → (A → B) → Found A → Found B → Type 0
+FoundSame f plain mapped = (mapped.addr ≡ plain.addr) × (mapped.bus ≡ f plain.bus) × (mapped.cycles ≡ plain.cycles)
+
+find-same : (A B : Type 0) (from : Bus A) (to : Bus B) (f : A → B) → Maps A B from to f
+  → (writes : Bool) (mode : Mode) (c : Cpu) (a : A)
+  → FoundSame f (find from writes mode c a) (find to writes mode c (f a))
+find-same A B from to f m writes Zp c a = grind (m.0, m.1, m.2)
+find-same A B from to f m writes ZpX c a = grind (m.0, m.1, m.2)
+find-same A B from to f m writes ZpY c a = grind (m.0, m.1, m.2)
+find-same A B from to f m writes Abs c a = grind (m.0, m.1, m.2)
+find-same A B from to f m writes AbsX c a = grind (m.0, m.1, m.2)
+find-same A B from to f m writes AbsY c a = grind (m.0, m.1, m.2)
+find-same A B from to f m writes IndX c a = grind (m.0, m.1, m.2)
+find-same A B from to f m writes IndY c a = grind (m.0, m.1, m.2)
+
+abbrev AfterSame : {A B : Type 0} → (A → B) → After A → After B → Type 0
+AfterSame f plain mapped = (mapped.cpu ≡ plain.cpu) × (mapped.bus ≡ f plain.bus) × (mapped.cycles ≡ plain.cycles)
+
+exec-same : (A B : Type 0) (from : Bus A) (to : Bus B) (f : A → B) → Maps A B from to f
+  → (instr : Instr) (c : Cpu) (a : A) → AfterSame f (exec from instr c a) (exec to instr c (f a))
+exec-same A B from to f m (ReadImm op) c a = grind (m.0, m.1, m.2)
+exec-same A B from to f m (ReadMem op mode) c a = grind (m.0, m.1, m.2, find-same A B from to f m false mode c a)
+exec-same A B from to f m (Store reg mode) c a = grind (m.0, m.1, m.2, find-same A B from to f m true mode c a)
+exec-same A B from to f m (ModifyMem op mode) c a = grind (m.0, m.1, m.2, find-same A B from to f m true mode c a)
+exec-same A B from to f m (ModifyA op) c a = grind (m.0, m.1, m.2)
+exec-same A B from to f m (OneByte op) c a = grind (m.0, m.1, m.2)
+exec-same A B from to f m (Branch test) c a = grind (m.0, m.1, m.2)
+exec-same A B from to f m Pha c a = grind (m.0, m.1, m.2)
+exec-same A B from to f m Php c a = grind (m.0, m.1, m.2)
+exec-same A B from to f m Pla c a = grind (m.0, m.1, m.2)
+exec-same A B from to f m Plp c a = grind (m.0, m.1, m.2)
+exec-same A B from to f m Jmp c a = grind (m.0, m.1, m.2)
+exec-same A B from to f m JmpInd c a = grind (m.0, m.1, m.2)
+exec-same A B from to f m Jsr c a = grind (m.0, m.1, m.2)
+exec-same A B from to f m Rts c a = grind (m.0, m.1, m.2)
+exec-same A B from to f m Rti c a = grind (m.0, m.1, m.2)
+exec-same A B from to f m Brk c a = grind (m.0, m.1, m.2)
+
+-- One instruction, and then any number.
+abbrev Same : {A B : Type 0} → (A → B) → Cpu × A × Option ℕ → Cpu × B × Option ℕ → Type 0
+Same f plain mapped = (mapped.0 ≡ plain.0) × (mapped.1 ≡ f plain.1) × (mapped.2 ≡ plain.2)
+
+step-same : (A B : Type 0) (from : Bus A) (to : Bus B) (f : A → B) → Maps A B from to f
+  → (c : Cpu) (a : A) → Same f (step A from c a) (step B to c (f a))
+step-same A B from to f m c a = go (decode (from.value a c.pc)) refl
+  where
+    go : (o : Option Instr) → decode (from.value a c.pc) ≡ o → Same f (step A from c a) (step B to c (f a))
+    go None e = grind (e, m.0, m.1, m.2)
+    go (Some instr) e = grind (e, m.0, m.1, m.2, exec-same A B from to f m instr c (from.after_read a c.pc))
+
+run-same : (A B : Type 0) (from : Bus A) (to : Bus B) (f : A → B) → Maps A B from to f
+  → (n : ℕ) (c : Cpu) (a : A) → Same f (run A from n c a) (run B to n c (f a))
+run-same A B from to f m zero c a = (refl, refl, refl)
+run-same A B from to f m (suc n) c a =
+  go (step A from c a).2 refl (run-same A B from to f m n (step A from c a).0 (step A from c a).1)
+  where
+    go : (o : Option ℕ) → (step A from c a).2 ≡ o
+      → Same f (run A from n (step A from c a).0 (step A from c a).1) (run B to n (step A from c a).0 (f (step A from c a).1))
+      → Same f (run A from (suc n) c a) (run B to (suc n) c (f a))
+    go None e rest = grind (e, step-same A B from to f m c a)
+    go (Some cycles) e rest = grind (e, rest, step-same A B from to f m c a)
+
+-- ---- The console and its deck
+
+pins-map : (A B : Type 0) (from : Bus A) (to : Bus B) (f : A → B) → Maps A B from to f
+  → Maps A B (pins13 A from) (pins13 B to) f
+pins-map A B from to f m = (λ a addr. m.0 a (addr % 8192), λ a addr. m.1 a (addr % 8192), λ a addr v. m.2 a (addr % 8192) v)
+
+deck-maps : (rom said : List ℕ) → Maps Atari Deck (atari rom (answers said)) deck (wound rom said)
+deck-maps rom said = (λ b addr. grind, λ b addr. grind, λ b addr v. grind)
+
+-- The registers and the cycles after n instructions are those of the console.
+pub played : (rom said : List ℕ) (n : ℕ) (c : Cpu) (b : Atari)
+  → Same (wound rom said) (ran rom (answers said) n c b) (run Deck (pins13 Deck deck) n c (wound rom said b))
+played rom said n c b =
+  run-same Atari Deck (machine rom (answers said)) (pins13 Deck deck) (wound rom said)
+    (pins-map Atari Deck (atari rom (answers said)) deck (wound rom said) (deck-maps rom said)) n c b
+
+-- ---- A run, an instruction at a time
+
+-- One more instruction after n.
+pub more : (B : Type 0) (bus : Bus B) (n : ℕ) (c : Cpu) (b : B) (c1 : Cpu) (b1 : B) (k : ℕ)
+  → run B bus n c b ≡ (c1, b1, Some k) → (c2 : Cpu) (b2 : B) (j : ℕ) → step B bus c1 b1 ≡ (c2, b2, Some j)
+  → (cycles : ℕ) × (run B bus (suc n) c b ≡ (c2, b2, Some cycles))
+more B bus zero c b c1 b1 k ran c2 b2 j stepped = (j + 0, grind (ran, stepped))
+more B bus (suc n) c b c1 b1 k ran c2 b2 j stepped =
+  go (step B bus c b).2 refl (run B bus n (step B bus c b).0 (step B bus c b).1).2 refl
+    (λ i e. more B bus n (step B bus c b).0 (step B bus c b).1 c1 b1 i e c2 b2 j stepped)
+  where
+    go : (o : Option ℕ) → (step B bus c b).2 ≡ o
+      → (p : Option ℕ) → (run B bus n (step B bus c b).0 (step B bus c b).1).2 ≡ p
+      → ((i : ℕ) → run B bus n (step B bus c b).0 (step B bus c b).1 ≡ (c1, b1, Some i)
+          → (cycles : ℕ) × (run B bus (suc n) (step B bus c b).0 (step B bus c b).1 ≡ (c2, b2, Some cycles)))
+      → (cycles : ℕ) × (run B bus (suc (suc n)) c b ≡ (c2, b2, Some cycles))
+    go None e p f rec = absurd (grind (e, ran))
+    go (Some m) e None f rec = absurd (grind (e, f, ran))
+    go (Some m) e (Some i) f rec =
+      let r = rec i (grind (e, f, ran)) in
+      (m + r.0, grind (e, r.1))
+
+-- ---- What a run on a deck shows of the cartridge
+
+pub met-from : (rom said held : List ℕ) (c0 : Cpu) (n x : ℕ) (c1 : Cpu) (d1 : Deck) (cycles : ℕ)
+  → c0.pc ≡ vector rom → Wired c0 → x < 2
+  → run Deck (pins13 Deck deck) n c0 (record { rom = rom; said = said; ram = λ k. get_or held k 0; heard = 0 })
+      ≡ (c1, d1, Some cycles)
+  → c1.pc ≡ TOP → (car d1.ram x).out ≡ 0 → 0x61 ≤ (car d1.ram x).far
+  → (car d1.ram x).high ≡ 0x05 → (car d1.ram x).mid ≡ 0x57 → (car d1.ram x).low ≡ 0x78
+  → Met rom
+met-from rom said held c0 n x c1 d1 cycles start wired player went top out far high mid low =
+  let b0 : Atari = record { ram = λ k. get_or held k 0; heard = 0 } in
+  let p = played rom said n c0 b0 in
+  let wind : wound rom said b0 ≡ record { rom = rom; said = said; ram = λ k. get_or held k 0; heard = 0 } = refl in
+  let on : run Deck (pins13 Deck deck) n c0 (wound rom said b0) ≡ (c1, d1, Some cycles) =
+    ap (λ d. run Deck (pins13 Deck deck) n c0 d) wind ∙ went in
+  let cpu : (ran rom (answers said) n c0 b0).0 ≡ c1 = sym p.0 ∙ ap (λ r. r.0) on in
+  let ram : (ran rom (answers said) n c0 b0).1.ram ≡ d1.ram = ap (λ d. d.ram) (sym (sym (ap (λ r. r.1) on) ∙ p.1)) in
+  ( answers said, (λ k. get_or held k 0), c0, n, x, start, wired, player
+  , ap (λ c. c.pc) cpu ∙ top
+  , subst (λ m. (car m x).out ≡ 0) (sym ram) out
+  , subst (λ m. 0x61 ≤ (car m x).far) (sym ram) far
+  , subst (λ m. (car m x).high ≡ 0x05) (sym ram) high
+  , subst (λ m. (car m x).mid ≡ 0x57) (sym ram) mid
+  , subst (λ m. (car m x).low ≡ 0x78) (sym ram) low )

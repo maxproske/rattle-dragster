@@ -1,0 +1,39 @@
+//! The 6507's thirteen address pins.
+use crate::{step, Bus, Cpu};
+use std::marker::Model;
+
+/// A bus as the 6507 drives it: only the low 13 bits of an address get out.
+#[derive(Drop)]
+pub struct Pins13<B> {
+    pub bus: B,
+}
+
+/// Clauses see it as the bus inside.
+impl<B> Model for Pins13<B> {
+    ghost Value = { B };
+    ghost Pins13 = { λ bus. bus };
+}
+
+impl<B: Bus> Bus for Pins13<B> {
+    ghost value = { λ b addr. B-Bus.value b (addr % 8192) };
+    ghost after_read = { λ b addr. B-Bus.after_read b (addr % 8192) };
+    ghost after_write = { λ b addr v. B-Bus.after_write b (addr % 8192) v };
+
+    fn read(&mut self, addr: u16) -> u8 {
+        self.bus.read(addr & 0x1FFF)
+    }
+
+    fn write(&mut self, addr: u16, val: u8) {
+        self.bus.write(addr & 0x1FFF, val)
+    }
+}
+
+/// One instruction of the 6507: `step`, on a bus that sees 13 address bits.
+pub fn step_6507<B: Bus>(cpu: &mut Cpu, pins: &mut Pins13<B>) -> Option<u8>
+    ensures {
+        (cpu.new, pins.new, result)
+            ≡ specs.step B (specs.pins13 B (specs.bus B B-Bus.value B-Bus.after_read B-Bus.after_write)) cpu.old pins.old
+    }
+{
+    step(cpu, pins)
+}

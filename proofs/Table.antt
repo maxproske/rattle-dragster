@@ -1,0 +1,105 @@
+-- What the table holds, in terms of `best`. Nothing here mentions the program either.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, leb, length, ltb, max, refl, true, ℕ,
+    ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_or, get_or-append, get_or-append_right
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.dragster.crate.proofs.Runs use worth-bound, worth-same
+from Rattle.dragster.specs use FINISH, Start, State, Valid, after, best, index, look, step, turn, worth
+
+pub start-valid : (s : State) → Start s → Valid s
+start-valid s start = (start.0, omega (start.1), omega (start.2), start.3)
+
+pub step-valid : (s : State) (gas clutch : Bool) (t : State) → Valid s → step s gas clutch ≡ Some t → Valid t
+step-valid s gas clutch t valid e = grind_qf
+
+flag : Bool → ℕ
+flag b = cond b 1 0
+
+same-flag : (a b : Bool) → flag a ≡ flag b → a ≡ b
+unfolding flag
+same-flag false false e = refl
+same-flag true true e = refl
+same-flag false true e = absurd (omega e)
+same-flag true false e = absurd (omega e)
+
+flag-small : (b : Bool) → flag b ≤ 1
+unfolding flag
+flag-small false = omega
+flag-small true = omega
+
+digits : (f g c v t f' g' c' v' t' : ℕ) → f < 8 → g ≤ 4 → c ≤ 1 → v < 256 → t < 32
+  → f' < 8 → g' ≤ 4 → c' ≤ 1 → v' < 256 → t' < 32
+  → t * 20480 + v * 80 + c * 40 + g * 8 + f ≡ t' * 20480 + v' * 80 + c' * 40 + g' * 8 + f'
+  → (f ≡ f') × (g ≡ g') × (c ≡ c') × (v ≡ v') × (t ≡ t')
+digits f g c v t f' g' c' v' t' a1 a2 a3 a4 a5 b1 b2 b3 b4 b5 e = (omega, omega, omega, omega, omega)
+
+same-state : (s t : State) → Valid s → Valid t → index s ≡ index t → s ≡ t
+unfolding flag
+same-state s t vs vt e =
+  let d = digits s.frame s.gear (flag s.clutch) s.speed s.tach t.frame t.gear (flag t.clutch) t.speed t.tach
+        vs.0 vs.1 (flag-small s.clutch) vs.2 vs.3 vt.0 vt.1 (flag-small t.clutch) vt.2 vt.3 e in
+  let same = same-flag s.clutch t.clutch d.2 in
+  λ i. record { frame = d.0 i; gear = d.1 i; clutch = same i; speed = d.3 i; tach = d.4 i }
+
+-- ---- One pass of the program
+
+max4 : (a b c d k : ℕ) → a ≤ k → b ≤ k → c ≤ k → d ≤ k → max (max a b) (max c d) ≤ k
+max4 a b c d k ha hb hc hd = grind
+
+pub after-bound : (value : State → ℕ) (k : ℕ) → ((t : State) → Valid t → value t ≤ k)
+  → (s : State) (gas clutch : Bool) → Valid s → after value s gas clutch ≤ k
+after-bound value k h s gas clutch valid =
+  worth-bound value k h (step s gas clutch) (λ t e. step-valid s gas clutch t valid e)
+
+pub turn-bound : (value : State → ℕ) (k : ℕ) → ((t : State) → Valid t → value t ≤ k)
+  → (s : State) → Valid s → turn value s ≤ 255 + k
+turn-bound value k h s valid =
+  omega only
+    ( max4 (after value s false false) (after value s false true) (after value s true false) (after value s true true) k
+        (after-bound value k h s false false valid) (after-bound value k h s false true valid)
+        (after-bound value k h s true false valid) (after-bound value k h s true true valid)
+    , valid.2 )
+
+pub best-bound : (n : ℕ) (s : State) → Valid s → best n s ≤ 255 * n
+best-bound zero s valid = omega
+best-bound (suc n) s valid = omega only (turn-bound (best n) (255 * n) (best-bound n) s valid)
+
+pub turn-same : (v w : State → ℕ) → ((t : State) → Valid t → v t ≡ w t) → (s : State) → Valid s → turn v s ≡ turn w s
+turn-same v w h s valid =
+  let one = λ (gas clutch : Bool). worth-same v w h (step s gas clutch) (λ t e. step-valid s gas clutch t valid e) in
+  λ i. s.speed + max (max (one false false i) (one false true i)) (max (one true false i) (one true true i))
+
+pub pushed : (new : List ℕ) (at : State) (f : State → ℕ) → Valid at → length new ≡ index at
+  → ((s : State) → Valid s → index s < length new → look new s ≡ f s)
+  → (s : State) → Valid s → index s < length new + 1 → look (new ++ [ f at ]) s ≡ f s
+pushed new at f valid-at len known s valid inside =
+  let cases : (index s < length new) ⊎ (index s ≡ index at) = omega only (inside, len) in
+  elim cases [
+    inl lt ↦ get_or-append new [ f at ] 0 (index s) lt ∙ known s valid lt
+  | inr eq ↦
+      get_or-append_right new [ f at ] 0 (index s) (omega only (eq, len))
+      ∙ (ap (λ k. get_or [ f at ] k 0) (let zeroth : index s - length new ≡ 0 = omega only (eq, len) in zeroth)
+      ∙ ap f (sym (same-state s at valid valid-at eq)))
+  ]
+
+-- ---- The whole search
+
+abbrev pub Holds : ℕ → List ℕ → Type 0
+Holds n table = (s : State) → Valid s → look table s ≡ best n s
+
+pub won : (n : ℕ) (table : List ℕ) → Holds n table → ((s : State) × Start s × (FINISH ≤ look table s))
+  → (s : State) × Start s × (FINISH ≤ best n s)
+won n table holds w = (w.0, w.1, subst (λ m. FINISH ≤ m) (holds w.0 (start-valid w.0 w.1)) w.2)
+
+pub lost : (n : ℕ) (table : List ℕ) → Holds n table
+  → ((s : State) → Start s → look table s < FINISH)
+  → ((k : ℕ) (s : State) → k < n → Start s → best k s < FINISH)
+  → (k : ℕ) (s : State) → k ≤ n → Start s → best k s < FINISH
+lost n table holds now before k s small start =
+  let cases : (k < n) ⊎ (n ≡ k) = omega only small in
+  elim cases [
+    inl lt ↦ before k s lt start
+  | inr eq ↦ subst (λ m. best m s < FINISH) eq (subst (λ m. m < FINISH) (holds s (start-valid s start)) (now s start))
+  ]

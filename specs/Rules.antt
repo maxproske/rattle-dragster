@@ -1,0 +1,113 @@
+-- The rules of Dragster, what a run is, and what "fastest" means.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, max, true, ℕ,
+    ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
+pub from Rattle.dragster.types use search-FINISH as FINISH, search-State as State
+from native.List use get_or
+
+-- What each field of a real car's state can hold.
+abbrev pub Valid : State → Type 0
+Valid s = (s.frame < 8) × (s.gear ≤ 4) × (s.speed < 256) × (s.tach < 32)
+
+-- A race starts at rest and in neutral. The frame counter, the tachometer and the clutch are
+-- whatever the countdown left, so all 512 combinations count as starts.
+abbrev pub Start : State → Type 0
+Start s = (s.frame < 8) × (s.gear ≡ 0) × (s.speed ≡ 0) × (s.tach < 32)
+
+-- ---- One turn. A minus stops at 0.
+
+-- The gear that drives the car: none while the clutch is in.
+abbrev pub drive : State → ℕ
+drive s = cond s.clutch 0 s.gear
+
+-- The engine answers the pedal only on every so many turns, fewer in a high gear.
+abbrev pub period : ℕ → ℕ
+period gear = cond (leb gear 1) 1 (cond (eqb gear 2) 2 (cond (eqb gear 3) 4 8))
+
+abbrev pub rate : ℕ → ℕ
+rate gear = cond (eqb gear 0) 3 1
+
+abbrev pub revs : State → Bool → ℕ
+revs s gas =
+  cond (eqb ((s.frame + 1) % 8 % period (drive s)) 0)
+    (cond gas (s.tach + rate (drive s)) (s.tach - rate (drive s)))
+    s.tach
+
+-- The speed that a gear pulls towards.
+abbrev pub ceiling : ℕ → ℕ → ℕ
+ceiling gear r =
+  cond (leb gear 1) r
+    (cond (eqb gear 2) (r * 2 + cond (leb 20 r) 1 0)
+      (cond (eqb gear 3) (r * 4 + cond (leb 20 r) 2 0)
+        (r * 8 + cond (leb 20 r) 4 0)))
+
+abbrev pub speed : ℕ → ℕ → ℕ → ℕ
+speed gear now top = cond (eqb gear 0) now (cond (ltb now top) (now + 2) (cond (ltb top now) (now - 1) now))
+
+-- A car far below the ceiling drags the engine down.
+abbrev pub tach : ℕ → ℕ → ℕ → ℕ → ℕ
+tach gear now top r = cond (eqb gear 0) r (cond (leb (now + 16) top) (r - 1) r)
+
+-- Letting the clutch out shifts up, to fourth at most.
+abbrev pub gear : State → Bool → ℕ
+gear s clutch = cond (s.clutch && (cond clutch false true && ltb s.gear 4)) (s.gear + 1) s.gear
+
+-- At 32 the engine blows, and the car never moves again.
+abbrev pub step : State → Bool → Bool → Option State
+step s gas clutch =
+  cond (leb 32 (revs s gas)) None
+    (Some (record {
+      frame = (s.frame + 1) % 8;
+      gear = gear s clutch;
+      clutch = clutch;
+      speed = speed (drive s) s.speed (ceiling (drive s) (revs s gas));
+      tach = tach (drive s) s.speed (ceiling (drive s) (revs s gas)) (revs s gas);
+    }))
+
+-- ---- A run
+
+-- What is held during one turn: the gas, then the clutch.
+abbrev pub Input : Type 0
+Input = Bool × Bool
+
+abbrev pub worth : (State → ℕ) → Option State → ℕ
+worth value None = 0
+worth value (Some t) = value t
+
+abbrev pub after : (State → ℕ) → State → Bool → Bool → ℕ
+after value s gas clutch = worth value (step s gas clutch)
+
+-- How far some inputs take the car. Each turn adds the speed that it started with, also
+-- the turn that blows the engine.
+abbrev pub run : List Input → State → ℕ
+run [] s = 0
+run (i ∷ rest) s = s.speed + after (run rest) s i.0 i.1
+
+abbrev pub Reaches : ℕ → Type 0
+Reaches n = (s : State) × (inputs : List Input) × Start s × (length inputs ≡ n) × (FINISH ≤ run inputs s)
+
+-- Some run of n turns reaches the finish, and no shorter one does.
+abbrev pub Fastest : ℕ → Type 0
+Fastest n = Reaches n
+  × ((s : State) (inputs : List Input) → Start s → length inputs < n → run inputs s < FINISH)
+
+abbrev pub NoneWithin : ℕ → Type 0
+NoneWithin limit = (s : State) (inputs : List Input) → Start s → length inputs ≤ limit → run inputs s < FINISH
+
+-- ---- What the search computes. The proofs tie it to the runs above.
+
+abbrev pub index : State → ℕ
+index s = s.tach * 20480 + s.speed * 80 + cond s.clutch 1 0 * 40 + s.gear * 8 + s.frame
+
+abbrev pub look : List ℕ → State → ℕ
+look table s = get_or table (index s) 0
+
+abbrev pub turn : (State → ℕ) → State → ℕ
+turn value s = s.speed + max
+  (max (after value s false false) (after value s false true))
+  (max (after value s true false) (after value s true true))
+
+abbrev pub best : ℕ → State → ℕ
+best zero s = 0
+best (suc n) s = turn (best n) s

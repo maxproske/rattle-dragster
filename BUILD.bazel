@@ -1,0 +1,8 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# Building this checks every proof, then optimizes.
+rattle_binary(
+    name = "dragster",
+    deps = ["//cpu", "@rattle//library/std"],
+    o3 = True,
+)

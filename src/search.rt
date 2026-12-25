@@ -1,0 +1,179 @@
+//! Backward dynamic programming over every state of the car.
+//!
+//! `table[index(s)]` is the most distance that any inputs can add from state `s`
+//! in the turns that are left. One pass over the table allows one turn more.
+
+/// What decides how the car moves. Distance isn't here, since nothing reads it.
+#[derive(Clone, Copy)]
+pub struct State {
+    /// The game's frame counter, halved, modulo 8.
+    pub frame: u8,
+    pub gear: u8,
+    /// Whether the clutch is in.
+    pub clutch: bool,
+    pub speed: u8,
+    pub tach: u8,
+}
+
+/// 8 frames, 5 gears, 2 clutch positions, 256 speeds and 32 tachometer readings.
+pub const STATES: usize = 655360;
+/// The finish line.
+pub const FINISH: u16 = 24832;
+
+/// One turn of the car's rules, or `None` if the engine blows.
+#[total]
+pub fn step(s: State, gas: bool, clutch: bool) -> Option<State>
+    requires { specs.Valid s }
+    ensures rules { result ≡ specs.step s gas clutch }
+    ensures valid { (t : types.search-State) → result ≡ Some t → specs.Valid t }
+{
+    let frame = (s.frame + 1) % 8;
+    let gear = if s.clutch { 0 } else { s.gear };
+    let period: u8 = if gear <= 1 { 1 } else if gear == 2 { 2 } else if gear == 3 { 4 } else { 8 };
+    let rate: u8 = if gear == 0 { 3 } else { 1 };
+    let revs = if frame % period != 0 {
+        s.tach
+    } else if gas {
+        s.tach + rate
+    } else if s.tach < rate {
+        0
+    } else {
+        s.tach - rate
+    };
+    if revs >= 32 {
+        return None;
+    }
+    let ceiling: u8 = if gear <= 1 {
+        revs
+    } else if gear == 2 {
+        revs * 2 + if revs >= 20 { 1 } else { 0 }
+    } else if gear == 3 {
+        revs * 4 + if revs >= 20 { 2 } else { 0 }
+    } else {
+        revs * 8 + if revs >= 20 { 4 } else { 0 }
+    };
+    let speed = if gear == 0 {
+        s.speed
+    } else if s.speed < ceiling {
+        s.speed + 2
+    } else if ceiling < s.speed {
+        s.speed - 1
+    } else {
+        s.speed
+    };
+    let tach = if gear != 0 && s.speed < ceiling && ceiling - s.speed >= 16 { revs - 1 } else { revs };
+    let next = if s.clutch && !clutch && s.gear < 4 { s.gear + 1 } else { s.gear };
+    Some(State { frame, gear: next, clutch, speed, tach })
+}
+
+#[total]
+pub fn index(s: State) -> usize
+    requires { specs.Valid s }
+    ensures place { result ≡ specs.index s }
+    ensures inside { result < types.search-STATES }
+{
+    let clutch: usize = if s.clutch { 1 } else { 0 };
+    s.tach as usize * 20480 + s.speed as usize * 80 + clutch * 40 + s.gear as usize * 8 + s.frame as usize
+}
+
+#[total]
+pub fn state(i: usize) -> State
+    requires { i < types.search-STATES }
+    ensures valid { specs.Valid result }
+    ensures place { specs.index result ≡ i }
+{
+    State {
+        frame: (i % 8) as u8,
+        gear: (i / 8 % 5) as u8,
+        clutch: i / 40 % 2 == 1,
+        speed: (i / 80 % 256) as u8,
+        tach: (i / 20480) as u8,
+    }
+}
+
+/// The most distance after one input, given what each state is worth from there on.
+#[total]
+fn after(table: &[u16], s: State, gas: bool, clutch: bool) -> u16
+    requires { specs.Valid s }
+    requires size { length table.now ≡ types.search-STATES }
+    ensures { result ≡ specs.after (specs.look table.now) s gas clutch }
+{
+    match step(s, gas, clutch) {
+        Some(t) => table[index(t)],
+        None => 0,
+    }
+}
+
+#[total]
+fn larger(a: u16, b: u16) -> u16
+    ensures { result ≡ max a b }
+{
+    if a < b { b } else { a }
+}
+
+/// The table for one turn more.
+#[total]
+fn extend(table: &[u16]) -> Vec<u16>
+    requires size { length table.now ≡ types.search-STATES }
+    requires room { (s : types.search-State) → specs.Valid s → specs.look table.now s ≤ 60000 }
+    ensures size { length result ≡ types.search-STATES }
+    ensures turn { (s : types.search-State) → specs.Valid s → specs.look result s ≡ specs.turn (specs.look table.now) s }
+{
+    let mut new: Vec<u16> = Vec::with_capacity(STATES);
+    let mut i = 0;
+    while i < STATES {
+        let s = state(i);
+        let coast = larger(after(table, s, false, false), after(table, s, false, true));
+        let gas = larger(after(table, s, true, false), after(table, s, true, true));
+        new.push(s.speed as u16 + larger(coast, gas));
+        i += 1;
+    }
+    new
+}
+
+/// Whether any of the 512 starts can get to the finish.
+#[total]
+fn finishes(table: &[u16]) -> bool
+    requires size { length table.now ≡ types.search-STATES }
+    ensures yes { result ≡ true → (s : types.search-State) × specs.Start s × (types.search-FINISH ≤ specs.look table.now s) }
+    ensures no { result ≡ false → (s : types.search-State) → specs.Start s → specs.look table.now s < types.search-FINISH }
+{
+    let mut k: usize = 0;
+    while k < 512 {
+        let s = State { frame: (k % 8) as u8, gear: 0, clutch: k < 256, speed: 0, tach: (k / 8 % 32) as u8 };
+        if table[index(s)] >= FINISH {
+            return true;
+        }
+        k += 1;
+    }
+    false
+}
+
+/// The fewest turns in which any inputs, from any start, reach the finish.
+#[total]
+pub fn fewest_turns(limit: u8) -> Option<u8>
+    requires { limit ≤ 200 }
+    ensures fastest { (n : ℕ) → result ≡ Some n → specs.Fastest n }
+    ensures none { result ≡ None → specs.NoneWithin limit }
+{
+    let mut table: Vec<u16> = vec![0; STATES];
+    let mut turns: u8 = 0;
+    while turns < limit {
+        if finishes(&table) {
+            return Some(turns);
+        }
+        table = extend(&table);
+        turns += 1;
+    }
+    if finishes(&table) { Some(turns) } else { None }
+}
+
+/// The search, run for long enough: 200 turns is a time of 6.68. It returns 167, and with
+/// that answer the bound holds for every cartridge that the lift holds for.
+#[total]
+pub fn bound() -> Option<u8>
+    ensures fastest { (n : ℕ) → result ≡ Some n → specs.Fastest n }
+    ensures game { result ≡ Some 167 → specs.GameHalf }
+{
+    fewest_turns(200)
+}

@@ -1,0 +1,95 @@
+-- What the code's masks and shifts mean as arithmetic. The default tactic uses these.
+-- Several proofs follow ratnes's proofs/OpsProofs.antt (MIT, see LICENSE).
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, bit_and, bit_or, bit_xor, cond, eqb, false, leb, ltb, not, refl, true, ℕ,
+    ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from native.Bits use
+    bit_and-two-pow, bit_and-two-pow-sub-one, bit_not, bit_not_of_lt, bit_or-eq-add, bit_xor-lt-two-pow,
+    digit_laws, eq_of_test_bit-eq, test_bit, test_bit_def, test_bit_of_lt-two-pow, two-pow-pos, zero-test_bit
+from std.Path use ap, sym, ◌∙◌
+
+-- ---- Masks that keep low bits
+
+pub mask4 : (x : ℕ) → bit_and x 15 ≡ x % 16
+mask4 x = bit_and-two-pow-sub-one 4 x
+
+pub mask8 : (x : ℕ) → bit_and x 255 ≡ x % 256
+mask8 x = bit_and-two-pow-sub-one 8 x
+
+pub mask13 : (x : ℕ) → bit_and x 8191 ≡ x % 8192
+mask13 x = bit_and-two-pow-sub-one 13 x
+
+-- ---- Testing one bit
+
+picked : (b : Bool) (m : ℕ) → 0 < m → not (eqb (cond b m 0) 0) ≡ b
+picked true m positive = grind_qf positive
+picked false m positive = refl
+
+test_mask : (x k : ℕ) → not (eqb (bit_and x (2 ^ k)) 0) ≡ eqb (x / 2 ^ k % 2) 1
+test_mask x k =
+  ap (λ v. not (eqb v 0)) (bit_and-two-pow k x) ∙ picked (test_bit x k) (2 ^ k) (two-pow-pos k) ∙ test_bit_def x k
+
+pub test1 : (x : ℕ) → not (eqb (bit_and x 1) 0) ≡ eqb (x / 1 % 2) 1
+test1 x = test_mask x 0
+
+pub test2 : (x : ℕ) → not (eqb (bit_and x 2) 0) ≡ eqb (x / 2 % 2) 1
+test2 x = test_mask x 1
+
+pub test4 : (x : ℕ) → not (eqb (bit_and x 4) 0) ≡ eqb (x / 4 % 2) 1
+test4 x = test_mask x 2
+
+pub test8 : (x : ℕ) → not (eqb (bit_and x 8) 0) ≡ eqb (x / 8 % 2) 1
+test8 x = test_mask x 3
+
+pub test64 : (x : ℕ) → not (eqb (bit_and x 64) 0) ≡ eqb (x / 64 % 2) 1
+test64 x = test_mask x 6
+
+pub test128 : (x : ℕ) → not (eqb (bit_and x 128) 0) ≡ eqb (x / 128 % 2) 1
+test128 x = test_mask x 7
+
+-- ---- The high digit of a byte
+
+pub high_digit : (a : ℕ) → a < 256 → bit_and a 240 ≡ a / 16 * 16
+high_digit a small =
+  let inverse : 240 ≡ bit_not 8 15 = sym (bit_not_of_lt 8 15 omega) in
+  let sixteen : 16 ≡ 2 ^ 4 = refl in
+  let fifteen : 15 ≡ 2 ^ 4 - 1 = refl in
+  ap (λ x. bit_and a x) inverse
+  ∙ eq_of_test_bit-eq _ _ (λ i.
+      let right : test_bit (a / 16 * 16) i ≡ (leb 4 i && test_bit a i) =
+        ap (λ z. test_bit (a / z * z) i) sixteen ∙ simp digit_laws (grind_qf small) in
+      let left : test_bit (bit_and a (bit_not 8 15)) i ≡ (test_bit a i && (ltb i 8 && not (ltb i 4))) =
+        ap (λ w. test_bit (bit_and a (bit_not 8 w)) i) fifteen ∙ simp digit_laws grind_qf in
+      let above : 8 ≤ i → test_bit a i ≡ false = λ far. test_bit_of_lt-two-pow 8 a i small far in
+      grind_qf (right, left, above))
+
+-- ---- Two bytes as an address
+
+pub word_or : (l h : ℕ) → l < 256 → h < 256 → bit_or (h * 256 % 65536) l ≡ h * 256 + l
+word_or l h small_l small_h =
+  let whole : h * 256 % 65536 ≡ h * 256 = omega in
+  let power : 256 ≡ 2 ^ 8 = refl in
+  let apart : bit_and (h * 256) l ≡ 0 =
+    eq_of_test_bit-eq _ _ (λ i.
+      let below : i < 8 → test_bit (h * 256) i ≡ false =
+        λ near. ap (λ z. test_bit (h * z) i) power ∙ simp digit_laws (grind_qf near) in
+      let above : 8 ≤ i → test_bit l i ≡ false = λ far. test_bit_of_lt-two-pow 8 l i small_l far in
+      simp digit_laws (grind_qf (zero-test_bit i, below, above))) in
+  ap (λ x. bit_or x l) whole ∙ bit_or-eq-add (h * 256) l apart
+
+-- ---- The sign test for V: `!(a ^ m) & (a ^ r) & 0x80`
+
+sign_bit : (v : ℕ) → v < 256 → test_bit v 7 ≡ leb 128 v
+sign_bit v small = test_bit_def v 7 ∙ grind_qf small
+
+pub wrong_sign : (a m r : ℕ) → a < 256 → m < 256 → r < 256
+  → not (eqb (bit_and (bit_and (255 - bit_xor a m) (bit_xor a r)) 128) 0)
+    ≡ cond (leb 128 a) (leb 128 m && not (leb 128 r)) (not (leb 128 m) && leb 128 r)
+wrong_sign a m r small_a small_m small_r =
+  let both : bit_xor a m < 2 ^ 8 = bit_xor-lt-two-pow 8 a m small_a small_m in
+  let inverse : 255 - bit_xor a m ≡ bit_not 8 (bit_xor a m) = sym (bit_not_of_lt 8 (bit_xor a m) both) in
+  test_mask (bit_and (255 - bit_xor a m) (bit_xor a r)) 7
+  ∙ sym (test_bit_def (bit_and (255 - bit_xor a m) (bit_xor a r)) 7)
+  ∙ ap (λ x. test_bit (bit_and x (bit_xor a r)) 7) inverse
+  ∙ simp digit_laws (grind_qf (sign_bit a small_a, sign_bit m small_m, sign_bit r small_r))

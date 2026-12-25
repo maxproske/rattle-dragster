@@ -1,0 +1,128 @@
+-- The game half: if the cartridge's code does what Frame.antt says, picture by picture,
+-- then no picture shows a car over the line with a time below 5.57.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, cond, false, inl, inr, refl, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.cpu.specs.Step use Bus, run, step
+from Rattle.cpu.types use Cpu
+from Rattle.dragster.types use frame-Car as Car, frame-Game as Game, frame-Input as Input
+from Rattle.dragster.specs.Atari use Atari
+from Rattle.dragster.specs.Bound use At, Bound, GameHalf, Lift, Safe, TOP, machine, ran
+from Rattle.dragster.specs.Frame use car, view
+from Rattle.dragster.specs.Rules use Fastest
+from Rattle.dragster.crate.proofs.Kept use Kept, Slow, kept-frame, kept-safe, kept-start, kept-tidy
+
+-- ---- Running j instructions and then k more is running j + k.
+
+-- The run met no opcode outside the processor's spec.
+abbrev pub Fine : Option ℕ → Type 0
+Fine cycles = (sum : ℕ) × (cycles ≡ Some sum)
+
+pub which : (o : Option ℕ) → (o ≡ None) ⊎ Fine o
+which None = inl refl
+which (Some sum) = inr (sum, refl)
+
+abbrev pub later : {B : Type 0} → Cpu × B × Option ℕ → ℕ → Cpu × B × Option ℕ
+later rest cycles = (rest.0, rest.1, elim rest.2 [ None ↦ None | Some more ↦ Some (cycles + more) ])
+
+pub later-fine : {B : Type 0} (rest : Cpu × B × Option ℕ) (cycles : ℕ) → Fine rest.2 → Fine (later rest cycles).2
+later-fine rest cycles fine =
+  (cycles + fine.0, ap (λ o. elim o [ None ↦ None | Some more ↦ Some (cycles + more) ]) fine.1)
+
+fine-later : {B : Type 0} (rest : Cpu × B × Option ℕ) (cycles : ℕ) → Fine (later rest cycles).2 → Fine rest.2
+fine-later rest cycles fine =
+  elim (which rest.2) [
+    inl stopped ↦
+      absurd (grind_qf only (sym fine.1 ∙ ap (λ o. elim o [ None ↦ None | Some more ↦ Some (cycles + more) ]) stopped))
+  | inr went ↦ went
+  ]
+
+abbrev pub Joined : (B : Type 0) → Bus B → ℕ → ℕ → Cpu → B → Cpu × B × Option ℕ → Type 0
+Joined B bus n k c b first =
+  ((run B bus n c b).0 ≡ (run B bus k first.0 first.1).0)
+  × ((run B bus n c b).1 ≡ (run B bus k first.0 first.1).1)
+  × (Fine (run B bus k first.0 first.1).2 → Fine (run B bus n c b).2)
+
+pub join : (B : Type 0) (bus : Bus B) (j k n : ℕ) (c : Cpu) (b : B) → n ≡ j + k → Fine (run B bus j c b).2
+  → Joined B bus n k c b (run B bus j c b)
+join B bus zero k n c b sum fine =
+  let same : k ≡ n = omega only sum in
+  subst (λ m. Joined B bus m k c b (c, b, Some 0)) same (refl, refl, λ went. went)
+join B bus (suc j) k zero c b sum fine = absurd (omega only sum)
+join B bus (suc j) k (suc n) c b sum fine =
+  let one = step B bus c b in
+  elim (which one.2) [
+    inl stopped ↦
+      let halted : run B bus (suc j) c b ≡ one =
+        ap (λ o. elim o [ None ↦ one | Some cycles ↦ later (run B bus j one.0 one.1) cycles ]) stopped in
+      let halt : (run B bus (suc j) c b).2 ≡ None = ap (λ r. r.2) halted ∙ stopped in
+      absurd (grind_qf only (sym fine.1 ∙ halt))
+  | inr went ↦
+      let first : run B bus (suc j) c b ≡ later (run B bus j one.0 one.1) went.0 =
+        ap (λ o. elim o [ None ↦ one | Some cycles ↦ later (run B bus j one.0 one.1) cycles ]) went.1 in
+      let whole : run B bus (suc n) c b ≡ later (run B bus n one.0 one.1) went.0 =
+        ap (λ o. elim o [ None ↦ one | Some cycles ↦ later (run B bus n one.0 one.1) cycles ]) went.1 in
+      let rest = join B bus j k n one.0 one.1 (omega only sum)
+        (fine-later (run B bus j one.0 one.1) went.0 (subst (λ r. Fine r.2) first fine)) in
+      subst (λ s. Joined B bus (suc n) k c b s) (sym first)
+        (subst (λ r. (r.0 ≡ (run B bus k (run B bus j one.0 one.1).0 (run B bus j one.0 one.1).1).0)
+            × (r.1 ≡ (run B bus k (run B bus j one.0 one.1).0 (run B bus j one.0 one.1).1).1)
+            × (Fine (run B bus k (run B bus j one.0 one.1).0 (run B bus j one.0 one.1).1).2 → Fine r.2))
+          (sym whole)
+          (rest.0, rest.1, λ fine_k. later-fine (run B bus n one.0 one.1) went.0 (rest.2 fine_k)))
+  ]
+
+-- ---- From picture to picture
+
+-- What `Bound` asks of the machine n instructions on.
+abbrev Sound : List ℕ → (ℕ → ℕ) → ℕ → Cpu → Atari → Type 0
+Sound rom world n c b =
+  Fine (ran rom world n c b).2
+  × ((ran rom world n c b).0.pc ≡ TOP
+      → Safe (car (ran rom world n c b).1.ram 0) × Safe (car (ran rom world n c b).1.ram 1))
+
+-- It is enough to be sound from a state that the machine passes through.
+through : (rom : List ℕ) (world : ℕ → ℕ) (n k : ℕ) (c : Cpu) (b : Atari) → k ≤ n → Fine (ran rom world k c b).2
+  → Sound rom world (n - k) (ran rom world k c b).0 (ran rom world k c b).1 → Sound rom world n c b
+through rom world n k c b within fine sound =
+  let joined = join Atari (machine rom world) k (n - k) n c b (omega only within) fine in
+  ( joined.2 sound.0
+  , λ top.
+      subst (λ m. Safe (car m.ram 0) × Safe (car m.ram 1)) (sym joined.1)
+        (sound.1 (sym (ap (λ r. r.pc) joined.0) ∙ top)) )
+
+from-picture : Slow → (rom : List ℕ) → Lift rom → (world : ℕ → ℕ) (fuel n : ℕ) (c : Cpu) (b : Atari) → n < fuel
+  → At c b → Kept (view b.ram) → Sound rom world n c b
+from-picture slow rom lift world zero n c b room at kept = absurd (omega only room)
+from-picture slow rom lift world (suc fuel) n c b room at kept =
+  elim (lift.1 world c b at (kept-tidy (view b.ram) kept) n) [
+    inl none ↦
+      subst (λ m. Sound rom world m c b) (sym none) ((0, refl), λ top. kept-safe (view b.ram) kept)
+  | inr (inl between) ↦ ((between.0, between.1), λ top. absurd (between.2 top))
+  | inr (inr reached) ↦
+      let k = reached.0 in
+      let next = reached.5 in
+      let shown = next.1 in
+      through rom world n k c b reached.2 (reached.3, reached.4)
+        (from-picture slow rom lift world fuel (n - k) (ran rom world k c b).0 (ran rom world k c b).1
+          (omega only (room, reached.1, reached.2)) next.0
+          (subst Kept (sym shown.1) (kept-frame slow (view b.ram) shown.0 kept)))
+  ]
+
+pub game-half : Slow → GameHalf
+game-half slow rom lift world ram0 c0 vector wired n =
+  let b0 : Atari = record { ram = ram0; heard = 0 } in
+  elim (lift.0 world ram0 c0 vector wired n) [
+    inl between ↦ ((between.0, between.1), λ top. absurd (between.2 top))
+  | inr reached ↦
+      let k = reached.0 in
+      let first = reached.5 in
+      through rom world n k c0 b0 reached.2 (reached.3, reached.4)
+        (from-picture slow rom lift world (suc n) (n - k) (ran rom world k c0 b0).0 (ran rom world k c0 b0).1
+          omega first.0 (subst Kept (sym first.1) kept-start))
+  ]
+
+-- The search's answer is what the game half needs.
+pub slow : Fastest 167 → Slow
+slow fastest s inputs start short = fastest.1 s inputs start (omega only short)

@@ -1,0 +1,192 @@
+//! Runs single-instruction tests through `cpu::step` on 64 KiB of plain memory, with all
+//! 16 address bits, and prints one letter for each test. tools/vectors.py makes the input.
+//! With any argument it runs `cpu::step_6507` instead, so that the memory sees 13 bits.
+//!
+//! Input, as decimal numbers: for each test the registers before (pc s a x y p), a count
+//! and that many (address, byte) pairs of memory; the same after; then a count and that
+//! many (address, byte, 0 for a read or 1 for a write) bus cycles.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use cpu::{step, step_6507, Bus, Cpu, Pins13};
+
+ghost { from native.List use get_or, set };
+
+/// Memory that logs every access as address * 512 + byte * 2 + (1 for a write).
+struct Ram {
+    mem: Vec<u8>,
+    log: Vec<u32>,
+}
+
+impl Bus for Ram {
+    ghost value = { λ ram addr. get_or ram.mem addr 0 };
+    ghost after_read = { λ ram addr. record ram { log = ram.log ++ [ addr * 512 + get_or ram.mem addr 0 * 2 ] } };
+    ghost after_write = { λ ram addr val. record { mem = set ram.mem addr val; log = ram.log ++ [ addr * 512 + val * 2 + 1 ] } };
+
+    fn read(&mut self, addr: u16) -> u8 {
+        let val = self.mem[addr as usize];
+        self.log.push(addr as u32 * 512 + val as u32 * 2);
+        val
+    }
+
+    fn write(&mut self, addr: u16, val: u8) {
+        self.mem[addr as usize] = val;
+        self.log.push(addr as u32 * 512 + val as u32 * 2 + 1);
+    }
+}
+
+fn next(numbers: &Vec<u32>, at: &mut usize) -> u32 {
+    if *at < numbers.len() {
+        let n = numbers[*at];
+        *at += 1;
+        n
+    } else {
+        0
+    }
+}
+
+fn byte(n: u32) -> u8 {
+    (n % 256) as u8
+}
+
+/// The six flags of a status byte, and the other registers.
+fn registers(numbers: &Vec<u32>, at: &mut usize) -> Cpu {
+    let pc = (next(numbers, at) % 65536) as u16;
+    let s = byte(next(numbers, at));
+    let a = byte(next(numbers, at));
+    let x = byte(next(numbers, at));
+    let y = byte(next(numbers, at));
+    let p = next(numbers, at);
+    Cpu {
+        a,
+        x,
+        y,
+        s,
+        pc,
+        carry: p % 2 == 1,
+        zero: p / 2 % 2 == 1,
+        irq_off: p / 4 % 2 == 1,
+        decimal: p / 8 % 2 == 1,
+        overflow: p / 64 % 2 == 1,
+        negative: p / 128 % 2 == 1,
+    }
+}
+
+fn same(a: &Cpu, b: &Cpu) -> bool {
+    a.a == b.a && a.x == b.x && a.y == b.y && a.s == b.s && a.pc == b.pc
+}
+
+fn same_flags(a: &Cpu, b: &Cpu) -> bool {
+    a.carry == b.carry
+        && a.zero == b.zero
+        && a.irq_off == b.irq_off
+        && a.decimal == b.decimal
+        && a.overflow == b.overflow
+        && a.negative == b.negative
+}
+
+/// P passed; U unsupported opcode; else what differed first: r registers, f flags,
+/// m memory, c the cycle count, t the bus trace.
+fn one(pins: &mut Pins13<Ram>, narrow: bool, numbers: &Vec<u32>, at: &mut usize) -> char {
+    let mut cpu = registers(numbers, at);
+    let mut used: Vec<usize> = Vec::new();
+    let mut count = next(numbers, at);
+    while count > 0 {
+        let addr = (next(numbers, at) % 65536) as usize;
+        pins.bus.mem[addr] = byte(next(numbers, at));
+        used.push(addr);
+        count -= 1;
+    }
+    pins.bus.log.clear();
+    let cycles = if narrow { step_6507(&mut cpu, pins) } else { step(&mut cpu, &mut pins.bus) };
+    let ram = &mut pins.bus;
+    let want = registers(numbers, at);
+    let mut verdict = 'P';
+    if !same_flags(&cpu, &want) {
+        verdict = 'f';
+    }
+    if !same(&cpu, &want) {
+        verdict = 'r';
+    }
+    count = next(numbers, at);
+    while count > 0 {
+        let addr = (next(numbers, at) % 65536) as usize;
+        if ram.mem[addr] != byte(next(numbers, at)) && verdict == 'P' {
+            verdict = 'm';
+        }
+        used.push(addr);
+        count -= 1;
+    }
+    count = next(numbers, at);
+    match cycles {
+        Some(n) => {
+            if n as u32 != count && verdict == 'P' {
+                verdict = 'c';
+            }
+        }
+        None => verdict = 'U',
+    }
+    let mut k = 0;
+    while count > 0 {
+        let addr = next(numbers, at) % 65536;
+        let val = next(numbers, at) % 256;
+        let write = next(numbers, at) % 2;
+        if (k >= ram.log.len() || ram.log[k] != addr * 512 + val * 2 + write) && verdict == 'P' {
+            verdict = 't';
+        }
+        k += 1;
+        count -= 1;
+    }
+    k = 0;
+    while k < ram.log.len() {
+        used.push((ram.log[k] / 512) as usize);
+        k += 1;
+    }
+    k = 0;
+    while k < used.len() {
+        ram.mem[used[k]] = 0;
+        k += 1;
+    }
+    verdict
+}
+
+#[unconfined]
+fn main() {
+    let text = match std::io::read_to_string(std::io::stdin()) {
+        Ok(text) => text,
+        Err(_) => return,
+    };
+    let bytes = text.as_bytes();
+    let mut numbers: Vec<u32> = Vec::new();
+    let mut number: u32 = 0;
+    let mut inside = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b >= b'0' && b <= b'9' {
+            number = number.wrapping_mul(10).wrapping_add((b - b'0') as u32);
+            inside = true;
+        } else if inside {
+            numbers.push(number);
+            number = 0;
+            inside = false;
+        }
+        i += 1;
+    }
+    if inside {
+        numbers.push(number);
+    }
+    let mut args = std::env::args();
+    let _ = args.next();
+    let narrow = match args.next() {
+        Some(_) => true,
+        None => false,
+    };
+    let mut pins = Pins13 { bus: Ram { mem: vec![0u8; 65536], log: Vec::new() } };
+    let mut verdicts = String::new();
+    let mut at = 0;
+    while at < numbers.len() {
+        verdicts.push(one(&mut pins, narrow, &numbers, &mut at));
+    }
+    println!("{verdicts}");
+}

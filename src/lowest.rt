@@ -1,0 +1,37 @@
+//! The theorem for one cartridge: no play of it shows a time below 5.57, and one shows 5.57.
+use crate::lift::{boots, draws};
+use crate::met::met;
+use crate::play::blocks;
+use crate::search::bound;
+
+ghost { from Rattle.dragster.specs.Bound use Bound };
+
+/// The whole check of these 2048 bytes. If it returns true then the bound holds for them:
+/// the three checks of the cartridge's code prove that it does what specs/Frame.antt says,
+/// and the search finds no run of that below 167 turns.
+#[total]
+pub fn accepts(rom: &[u8]) -> bool
+    ensures { result ≡ true → Bound rom.now }
+{
+    if !boots(rom) || !draws(rom) {
+        return false;
+    }
+    if !blocks(rom) {
+        return false;
+    }
+    match bound() {
+        Some(turns) => turns == 167,
+        None => false,
+    }
+}
+
+/// The bound, and a run that meets it: see `met`.
+#[total]
+pub fn lowest(rom: Vec<u8>, ram: Vec<u8>, said: Vec<u8>, a: u8, x: u8, y: u8, s: u8, steps: u32, player: u8) -> bool
+    ensures { result ≡ true → specs.Lowest rom }
+{
+    if !accepts(&rom) {
+        return false;
+    }
+    met(rom, ram, said, a, x, y, s, steps, player)
+}

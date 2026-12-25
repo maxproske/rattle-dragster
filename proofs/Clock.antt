@@ -1,0 +1,84 @@
+-- The clock counts turns: after k of them it reads 0.0334 × k in decimal, until it is full.
+from RattleGenerated.Prelude use
+    Bool, cond, eqb, false, inl, inr, leb, ltb, not, refl, true, ℕ,
+    ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌||◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.dragster.types use frame-Car as Car
+from Rattle.dragster.specs.Bound use Digits, decimal, time
+from Rattle.dragster.specs.Frame use clocked, dadd, high_sum, low_sum, mid_sum
+from Rattle.dragster.crate.proofs.Pick use skipped, under
+
+-- Two decimal digits as a byte.
+abbrev pub bcd : ℕ → ℕ
+bcd n = n / 10 * 16 + n % 10
+
+-- The clock after k turns.
+abbrev pub Ticks : ℕ → Car → Type 0
+Ticks k c =
+  (334 * k < 1000000) × (c.high ≡ bcd (334 * k / 10000)) × (c.mid ≡ bcd (334 * k / 100 % 100))
+  × (c.low ≡ bcd (334 * k % 100))
+
+-- ---- The processor's decimal addition adds decimal numbers.
+
+add-low : (n : ℕ) → n < 100 → dadd (bcd n) 0x34 0 ≡ bcd ((n + 34) % 100) + 256 * ((n + 34) / 100)
+add-low n small = grind
+
+add-mid : (n carry : ℕ) → n < 100 → carry ≤ 1
+  → dadd (bcd n) 0x03 carry ≡ bcd ((n + 3 + carry) % 100) + 256 * ((n + 3 + carry) / 100)
+add-mid n carry small bit = grind
+
+add-high : (n carry : ℕ) → n < 100 → carry ≤ 1
+  → dadd (bcd n) 0 carry ≡ bcd ((n + carry) % 100) + 256 * ((n + carry) / 100)
+add-high n carry small bit = grind
+
+cut : (sum v carry : ℕ) → v < 100 → sum ≡ bcd v + 256 * carry → (sum / 256 ≡ carry) × (sum % 256 ≡ bcd v)
+cut sum v carry small e = (omega, omega)
+
+-- One more turn on a clock that reads n.
+added : (h m l n : ℕ) → n < 1000000 → h ≡ bcd (n / 10000) → m ≡ bcd (n / 100 % 100) → l ≡ bcd (n % 100)
+  → dadd h 0 (dadd m 0x03 (dadd l 0x34 0 / 256) / 256) < 256
+  → (n + 334 < 1000000)
+  × (dadd h 0 (dadd m 0x03 (dadd l 0x34 0 / 256) / 256) % 256 ≡ bcd ((n + 334) / 10000))
+  × (dadd m 0x03 (dadd l 0x34 0 / 256) % 256 ≡ bcd ((n + 334) / 100 % 100))
+  × (dadd l 0x34 0 % 256 ≡ bcd ((n + 334) % 100))
+added h m l n small eh em el room =
+  let x = n % 100 in
+  let y = n / 100 % 100 in
+  let z = n / 10000 in
+  let p = (x + 34) / 100 in
+  let q = (y + 3 + p) / 100 in
+  let low : dadd l 0x34 0 ≡ bcd ((x + 34) % 100) + 256 * p =
+    subst (λ v. dadd v 0x34 0 ≡ bcd ((x + 34) % 100) + 256 * p) (sym el) (add-low x omega) in
+  let low_cut = cut (dadd l 0x34 0) ((x + 34) % 100) p omega low in
+  let mid : dadd m 0x03 (dadd l 0x34 0 / 256) ≡ bcd ((y + 3 + p) % 100) + 256 * q =
+    subst (λ t. dadd m 0x03 t ≡ bcd ((y + 3 + p) % 100) + 256 * q) (sym low_cut.0)
+      (subst (λ v. dadd v 0x03 p ≡ bcd ((y + 3 + p) % 100) + 256 * q) (sym em) (add-mid y p omega omega)) in
+  let mid_cut = cut (dadd m 0x03 (dadd l 0x34 0 / 256)) ((y + 3 + p) % 100) q omega mid in
+  let high : dadd h 0 (dadd m 0x03 (dadd l 0x34 0 / 256) / 256) ≡ bcd ((z + q) % 100) + 256 * ((z + q) / 100) =
+    subst (λ t. dadd h 0 t ≡ bcd ((z + q) % 100) + 256 * ((z + q) / 100)) (sym mid_cut.0)
+      (subst (λ v. dadd v 0 q ≡ bcd ((z + q) % 100) + 256 * ((z + q) / 100)) (sym eh) (add-high z q omega omega)) in
+  let high_cut = cut (dadd h 0 (dadd m 0x03 (dadd l 0x34 0 / 256) / 256)) ((z + q) % 100) ((z + q) / 100) omega high in
+  let fits : (z + q) / 100 ≡ 0 = omega only (high_cut.0, room) in
+  let e_high : (z + q) % 100 ≡ (n + 334) / 10000 = omega only fits in
+  let e_mid : (y + 3 + p) % 100 ≡ (n + 334) / 100 % 100 = omega in
+  let e_low : (x + 34) % 100 ≡ (n + 334) % 100 = omega in
+  (omega only fits, high_cut.1 ∙ ap bcd e_high, mid_cut.1 ∙ ap bcd e_mid, low_cut.1 ∙ ap bcd e_low)
+
+pub ticks-next : (k : ℕ) (c : Car) → Ticks k c → high_sum c < 256 → Ticks (k + 1) (clocked c)
+ticks-next k c t room =
+  let a = added c.high c.mid c.low (334 * k) t.0 t.1 t.2 t.3 room in
+  let shape : clocked c ≡ record c { low = low_sum c % 256; mid = mid_sum c % 256; high = high_sum c % 256 } =
+    skipped (leb 256 (high_sum c)) (record c { low = low_sum c % 256; mid = 0x99; high = 0x99 })
+      (record c { low = low_sum c % 256; mid = mid_sum c % 256; high = high_sum c % 256 }) (under 256 (high_sum c) room) in
+  let more : 334 * k + 334 ≡ 334 * (k + 1) = omega in
+  subst (λ r. Ticks (k + 1) r) (sym shape)
+    (subst (λ n. (n < 1000000) × (high_sum c % 256 ≡ bcd (n / 10000)) × (mid_sum c % 256 ≡ bcd (n / 100 % 100))
+        × (low_sum c % 256 ≡ bcd (n % 100))) more a)
+
+-- A running clock shows decimal digits, and they read 0.0334 × k.
+read : (h m l n : ℕ) → n < 1000000 → h ≡ bcd (n / 10000) → m ≡ bcd (n / 100 % 100) → l ≡ bcd (n % 100)
+  → Digits h × Digits m × Digits l × (decimal h * 10000 + decimal m * 100 + decimal l ≡ n)
+read h m l n small eh em el = ((omega, omega), (omega, omega), (omega, omega), omega)
+
+pub ticks-read : (k : ℕ) (c : Car) → Ticks k c → Digits c.high × Digits c.mid × Digits c.low × (time c ≡ 334 * k)
+ticks-read k c t = read c.high c.mid c.low (334 * k) t.0 t.1 t.2 t.3

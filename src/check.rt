@@ -1,0 +1,216 @@
+//! Reads a dump and plays the run that `met` is asked about. This file proves nothing: it is in
+//! Rattle's Rust dialect, proved safe and no more.
+#![dialect(Rust)]
+
+use crate::frame::{view, Car};
+use crate::lowest::lowest;
+use cpu::{step_6507, Bus, Cpu, Pins13};
+
+ghost { from native.List use get_or, set };
+
+/// Where a picture starts.
+const TOP: u16 = 0xF016;
+
+/// The cartridge, the RAM, and what the ports return during one frame. Any other read
+/// returns 0.
+struct Console {
+    rom: Vec<u8>,
+    ram: Vec<u8>,
+    stick: u8,
+    colour: u8,
+    switches: u8,
+    fire0: u8,
+    fire1: u8,
+    /// Reads of the switches so far: the game's first is for the colour switch.
+    asked: u8,
+    /// Every byte that was returned for a read outside the cartridge and the RAM.
+    said: Vec<u8>,
+}
+
+impl Bus for Console {
+    ghost value = {
+      λ c addr.
+        cond (eqb (addr / 4096 % 2) 1) (get_or c.rom (addr % 2048) 0)
+          (cond (eqb (addr / 128 % 2) 1 && eqb (addr / 512 % 2) 0) (get_or c.ram (addr % 128) 0)
+            (cond (eqb (addr / 128 % 2) 0)
+              (cond (eqb (addr % 16) 12) c.fire0
+                (cond (eqb (addr % 16) 13) c.fire1
+                  0))
+              (cond (eqb (addr % 8) 0) c.stick
+                (cond (eqb (addr % 8) 2) (cond (eqb c.asked 0) c.colour c.switches)
+                  0)))) };
+    ghost after_read = {
+      λ c addr.
+        cond (eqb (addr / 4096 % 2) 1 || (eqb (addr / 128 % 2) 1 && eqb (addr / 512 % 2) 0)) c
+          (record c {
+            asked = cond (eqb (addr / 128 % 2) 1 && eqb (addr % 8) 2) 1 c.asked;
+            said = c.said ++ (cond (eqb (addr / 128 % 2) 0)
+              (cond (eqb (addr % 16) 12) c.fire0
+                (cond (eqb (addr % 16) 13) c.fire1
+                  0))
+              (cond (eqb (addr % 8) 0) c.stick
+                (cond (eqb (addr % 8) 2) (cond (eqb c.asked 0) c.colour c.switches)
+                  0)) ∷ []);
+          }) };
+    ghost after_write = {
+      λ c addr val.
+        cond (eqb (addr / 4096 % 2) 0 && (eqb (addr / 128 % 2) 1 && eqb (addr / 512 % 2) 0))
+          (record c { ram = set c.ram (addr % 128) val }) c };
+
+    fn read(&mut self, addr: u16) -> u8 {
+        if addr / 4096 % 2 == 1 {
+            return self.rom[(addr % 2048) as usize];
+        }
+        if addr / 128 % 2 == 1 && addr / 512 % 2 == 0 {
+            return self.ram[(addr % 128) as usize];
+        }
+        let asked = self.asked;
+        let value = if addr / 128 % 2 == 0 {
+            if addr % 16 == 12 {
+                self.fire0
+            } else if addr % 16 == 13 {
+                self.fire1
+            } else {
+                0
+            }
+        } else if addr % 8 == 0 {
+            self.stick
+        } else if addr % 8 == 2 {
+            self.asked = 1;
+            if asked == 0 { self.colour } else { self.switches }
+        } else {
+            0
+        };
+        self.said.push(value);
+        value
+    }
+
+    fn write(&mut self, addr: u16, val: u8) {
+        if addr / 4096 % 2 == 0 && addr / 128 % 2 == 1 && addr / 512 % 2 == 0 {
+            self.ram[(addr % 128) as usize] = val;
+        }
+    }
+}
+
+/// The bytes on standard input, written as decimal numbers.
+#[unconfined]
+pub fn dump() -> Vec<u8> {
+    let mut rom: Vec<u8> = Vec::new();
+    let text = match std::io::read_to_string(std::io::stdin()) {
+        Ok(text) => text,
+        Err(_) => return rom,
+    };
+    let bytes = text.as_bytes();
+    let mut number: u32 = 0;
+    let mut inside = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b >= b'0' && b <= b'9' {
+            number = (number % 100) * 10 + (b - b'0') as u32;
+            inside = true;
+        } else if inside {
+            rom.push((number % 256) as u8);
+            number = 0;
+            inside = false;
+        }
+        i += 1;
+    }
+    if inside {
+        rom.push((number % 256) as u8);
+    }
+    rom
+}
+
+/// Part of a list of bytes.
+fn part(bytes: &Vec<u8>, from: usize, to: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = from;
+    while i < to && i < bytes.len() {
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Standard input has the cartridge's 2048 bytes and then a run: the 128
+/// bytes of RAM at power-on, the registers A, X, Y and S, and five bytes for each picture
+/// (the stick port, the switches as the game reads them first and then again, and the two
+/// fire buttons). The timer and everything else read 0.
+///
+/// The run is played here to find what the rest of the console returns, read by read, and
+/// where a car first shows 05 57 78. `met` then judges that list by itself.
+#[unconfined]
+pub fn run(bytes: Vec<u8>) {
+    if bytes.len() < 2048 + 132 {
+        println!("after the cartridge's 2048 bytes a run should follow, and this is {} bytes", bytes.len());
+        return;
+    }
+    let ram = part(&bytes, 2048, 2176);
+    let (a, x, y, s) = (bytes[2176], bytes[2177], bytes[2178], bytes[2179]);
+    let console = Console {
+        rom: part(&bytes, 0, 2048),
+        ram: part(&bytes, 2048, 2176),
+        stick: 0xFF,
+        colour: 0,
+        switches: 0xFF,
+        fire0: 0x80,
+        fire1: 0x80,
+        asked: 0,
+        said: Vec::new(),
+    };
+    let mut pins = Pins13 { bus: console };
+    let pc = bytes[0x7FC] as u16 + bytes[0x7FD] as u16 * 256;
+    let mut cpu =
+        Cpu { a, x, y, s, pc, carry: false, zero: false, irq_off: false, decimal: false, overflow: false, negative: false };
+    let mut steps: u32 = 0;
+    let mut pictures: u32 = 0;
+    let mut player: u8 = 2;
+    let mut at = 2180;
+    while at + 5 <= bytes.len() && player == 2 && steps < 100000000 {
+        pins.bus.stick = bytes[at];
+        pins.bus.colour = bytes[at + 1];
+        pins.bus.switches = bytes[at + 2];
+        pins.bus.fire0 = bytes[at + 3];
+        pins.bus.fire1 = bytes[at + 4];
+        pins.bus.asked = 0;
+        at += 5;
+        let mut back = false;
+        let mut left: u32 = 2000000;
+        while left > 0 && !back {
+            match step_6507(&mut cpu, &mut pins) {
+                Some(_) => left -= 1,
+                None => left = 0,
+            }
+            steps += 1;
+            back = cpu.pc == TOP;
+        }
+        if !back {
+            println!("picture {pictures}: the cartridge's code did not come back to the top");
+            return;
+        }
+        pictures += 1;
+        let game = view(&pins.bus.ram);
+        if shows(&game.one) {
+            player = 0;
+        } else if shows(&game.two) {
+            player = 1;
+        }
+    }
+    if player == 2 {
+        println!("{pictures} pictures, and no car shows 05 57 78 over the line");
+        return;
+    }
+    println!("pictures: {pictures}");
+    println!("instructions: {steps}");
+    println!("bytes from the rest of the console: {}", pins.bus.said.len());
+    println!("player: {}", player + 1);
+    let said = part(&pins.bus.said, 0, pins.bus.said.len());
+    let proved = lowest(part(&bytes, 0, 2048), ram, said, a, x, y, s, steps, player);
+    println!("5.57 is the lowest time that this cartridge can show: {}", if proved { "proved" } else { "refused" });
+}
+
+/// Over the line, not disqualified, with the clock at 05 57 78.
+fn shows(c: &Car) -> bool {
+    c.out == 0 && c.far >= 0x61 && c.high == 0x05 && c.mid == 0x57 && c.low == 0x78
+}

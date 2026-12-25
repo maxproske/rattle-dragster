@@ -1,0 +1,321 @@
+-- The whole game: what power-on gives and every frame keeps, whatever is read from outside.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, cond, eqb, false, inl, inr, leb, length, ltb, not, refl, true, ℕ,
+    ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌||◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.dragster.types use frame-Car as Car, frame-Game as Game, frame-Input as Input
+from Rattle.dragster.specs.Bound use Safe, Tidy
+from Rattle.dragster.specs.Rules use NoneWithin
+from Rattle.dragster.specs.Frame use
+    active, cleared, counted, frame, lined_up, next_game, played, power_on, reset, resets, selected, shuffled,
+    stick, ticked, woken, zeroed
+from Rattle.dragster.crate.proofs.Car use drove
+from Rattle.dragster.crate.proofs.Pick use at-least, below, either, zero-is, zero-not
+from Rattle.dragster.crate.proofs.Race use Ahead, Fair, fair-drove
+from Rattle.dragster.crate.proofs.Runs use attained
+from Rattle.dragster.crate.proofs.Turn use rules
+
+-- What the search proves: no run of 166 turns reaches the finish.
+abbrev pub Slow : Type 0
+Slow = NoneWithin 166
+
+-- The phase of the frame counter n at the next turn of player x. The counter's low bit says
+-- whose turn it is, and the bits above it time the engine.
+abbrev pub phase : ℕ → ℕ → ℕ
+phase x n = ((n + (n + x) % 2 + 1) / 2 + 7) % 8
+
+-- The game with its frame counter at n and the cars on phases p and q.
+abbrev pub Held : ℕ → ℕ → ℕ → Game → Type 0
+Held p q n g =
+  (g.game ≤ 1) × (g.wait ≤ 0x9F) × (0 < g.chance) × (g.chance < 256) × (g.idle < 256) × (g.count ≡ n)
+  × Fair g.wait g.idle p g.one × Fair g.wait g.idle q g.two
+
+abbrev pub Kept : Game → Type 0
+Kept g = (g.count < 256) × Held (phase 0 g.count) (phase 1 g.count) g.count g
+
+-- ---- The idle timer. Once the game is asleep, only Reset and Select wake it.
+
+fair-idle : (w idle idle' p : ℕ) (c : Car) → (idle' < 128 → idle < 128) → Fair w idle p c → Fair w idle' p c
+fair-idle w idle idle' p c awake fair =
+  ( fair.0
+  , λ clean.
+      let was = fair.1 clean in
+      ( was.0
+      , λ race.
+          let raced = was.1 race in
+          (λ on. let racing = raced.0 on in (racing.0, racing.1, λ woke. racing.2 (awake woke)), raced.1) ) )
+
+fair-asleep : (w idle p p' : ℕ) (c : Car) → 128 ≤ idle → Fair w idle p c → Fair w idle p' c
+fair-asleep w idle p p' c asleep fair =
+  ( fair.0
+  , λ clean.
+      let was = fair.1 clean in
+      ( was.0
+      , λ race.
+          let raced = was.1 race in
+          ( λ on. let racing = raced.0 on in (racing.0, racing.1, λ woke. absurd (omega only (woke, asleep)))
+          , raced.1 ) ) )
+
+tick-idle : (count idle : ℕ) → idle < 256
+  → (cond (eqb ((count + 1) % 256) 0) (cond (eqb ((idle + 1) % 256) 0) 128 ((idle + 1) % 256)) idle < 256)
+  × (cond (eqb ((count + 1) % 256) 0) (cond (eqb ((idle + 1) % 256) 0) 128 ((idle + 1) % 256)) idle < 128 → idle < 128)
+tick-idle count idle byte = (grind_qf, λ woke. grind_qf)
+
+held-ticked : (p q n : ℕ) (g : Game) → Held p q n g → Held p q ((n + 1) % 256) (ticked g)
+held-ticked p q n g h =
+  let idle = tick-idle g.count g.idle h.4 in
+  ( h.0, h.1, h.2, h.3, idle.0, ap (λ k. (k + 1) % 256) h.5
+  , fair-idle g.wait g.idle (ticked g).idle p g.one idle.1 h.6
+  , fair-idle g.wait g.idle (ticked g).idle q g.two idle.1 h.7 )
+
+-- ---- Reset: both cars wait on the line.
+
+fair-reset : (idle p : ℕ) (c : Car) → c.tach ≤ 31 → Fair 0x9F idle p (lined_up (cleared c))
+fair-reset idle p c low =
+  ( (low, omega, omega, omega, λ on. (omega, grind_qf))
+  , λ clean. (λ wait. (omega, omega, omega, omega, omega, omega), λ race. absurd (omega only race)) )
+
+held-reset : (p q n p' q' : ℕ) (g : Game) → Held p q n g → Held p' q' n (reset g)
+held-reset p q n p' q' g h =
+  let one = h.6 in
+  let two = h.7 in
+  let base_one = one.0 in
+  let base_two = two.0 in
+  (h.0, omega, omega, omega, omega, h.5, fair-reset 0 p' g.one base_one.0, fair-reset 0 q' g.two base_two.0)
+
+-- ---- Select: both cars are switched off and show no time.
+
+held-chosen : (p q n : ℕ) (g : Game) → Held p q n g → Held p q n (next_game g)
+held-chosen p q n g h =
+  let one = h.6 in
+  let two = h.7 in
+  let base_one = one.0 in
+  let base_two = two.0 in
+  ( omega, omega, omega, omega, omega, h.5
+  , ( (base_one.0, omega, base_one.2, base_one.3, λ on. absurd (omega only on))
+    , λ clean.
+        ( λ wait. absurd (omega only wait)
+        , λ race. (λ on. absurd (omega only on), λ off. inr (inl (refl, refl))) ) )
+  , ( (base_two.0, omega, base_two.2, base_two.3, λ on. absurd (omega only on))
+    , λ clean.
+        ( λ wait. absurd (omega only wait)
+        , λ race. (λ on. absurd (omega only on), λ off. inr (inl (refl, refl))) ) ) )
+
+selected-shape : (g : Game) (i : Input)
+  → (selected g i ≡ next_game g) ⊎ ((hold : ℕ) × (selected g i ≡ record g { hold = hold }))
+selected-shape g i =
+  elim (either (eqb (i.switches / 2 % 2) 0)) [
+    inr up ↦ inr (0, grind_qf only up)
+  | inl down ↦
+      elim (either (eqb g.hold 0)) [
+        inl first ↦ inl (grind_qf only (down, first))
+      | inr later ↦
+          elim (either (leb 128 ((g.hold + 255) % 256))) [
+            inl again ↦ inl (grind_qf only (down, later, again))
+          | inr not_yet ↦ inr ((g.hold + 255) % 256, grind_qf only (down, later, not_yet))
+          ]
+      ]
+  ]
+
+held-selected : (p q n : ℕ) (g : Game) (i : Input) → Held p q n g → Held p q n (selected g i)
+held-selected p q n g i h =
+  elim (selected-shape g i) [
+    inl new ↦ subst (Held p q n) (sym new) (held-chosen p q n g h)
+  | inr same ↦ subst (Held p q n) (sym same.1) h
+  ]
+
+-- ---- The countdown. When it ends the clocks start at zero, and every start is one that
+-- the search covers.
+
+ahead-start : Slow → (p : ℕ) (c : Car) → p < 8 → c.tach ≤ 31 → (c.gear % 128 ≡ 0) → (c.speed ≡ 0) → (c.far ≡ 0)
+  → (c.part ≡ 0) → Ahead 0 (c.far * 256 + c.part) (rules p c)
+ahead-start slow p c phase low neutral still line start m room =
+  let found = attained m (rules p c) in
+  let short = slow (rules p c) found.0 (phase, neutral, still, omega only low) (omega only (found.1, room)) in
+  omega only (short, found.2, line, start)
+
+fair-started : Slow → (idle p : ℕ) (c : Car) → p < 8 → Fair 1 idle p c → Fair 0 idle p (zeroed c)
+fair-started slow idle p c phase fair =
+  let base = fair.0 in
+  ( base
+  , λ clean.
+      let waiting = (fair.1 clean).0 omega in
+      ( λ wait. absurd (omega only wait)
+      , λ race.
+          ( λ on.
+              ( waiting.5, omega only waiting.3
+              , λ woke.
+                  ( 0, (omega, omega, omega, omega)
+                  , ahead-start slow p c phase base.0 waiting.1 waiting.2 waiting.3 waiting.4 ) )
+          , λ off. absurd (omega only (off, waiting.0)) ) ) )
+
+fair-counting : (w idle p : ℕ) (c : Car) → 2 ≤ w → Fair w idle p c → Fair (w - 1) idle p c
+fair-counting w idle p c more fair =
+  ( fair.0
+  , λ clean. (λ wait. (fair.1 clean).0 (omega only more), λ race. absurd (omega only (race, more))) )
+
+held-counted : Slow → (p q n : ℕ) (g : Game) → p < 8 → q < 8 → Held p q n g → Held p q n (counted g)
+held-counted slow p q n g phase_p phase_q h =
+  elim (either (eqb g.wait 0)) [
+    inl over ↦
+      let same : counted g ≡ g = grind_qf only over in
+      subst (Held p q n) (sym same) h
+  | inr counting ↦
+      elim (either (eqb g.wait 1)) [
+        inl last ↦
+          let ends : counted g ≡ record g { wait = 0; one = zeroed g.one; two = zeroed g.two } =
+            grind_qf only (counting, last) in
+          let one : g.wait ≡ 1 = grind_qf only last in
+          subst (Held p q n) (sym ends)
+            ( h.0, omega, h.2, h.3, h.4, h.5
+            , fair-started slow g.idle p g.one phase_p (subst (λ w. Fair w g.idle p g.one) one h.6)
+            , fair-started slow g.idle q g.two phase_q (subst (λ w. Fair w g.idle q g.two) one h.7) )
+      | inr early ↦
+          let goes : counted g ≡ record g { wait = g.wait - 1 } = grind_qf only (counting, early) in
+          let more : 2 ≤ g.wait = grind_qf only (counting, early) in
+          subst (Held p q n) (sym goes)
+            ( h.0, omega only h.1, h.2, h.3, h.4, h.5
+            , fair-counting g.wait g.idle p g.one more h.6, fair-counting g.wait g.idle q g.two more h.7 )
+      ]
+  ]
+
+-- ---- A player's turn
+
+shuffled-byte : (a : ℕ) → 0 < a → a < 256 → (0 < shuffled a) × (shuffled a < 256)
+shuffled-byte a some byte = (omega, omega)
+
+woke-idle : (woke : Bool) (idle : ℕ) → idle < 256 → cond woke 0x0C idle < 256
+woke-idle woke idle byte = grind_qf
+
+held-played-one : (p q n : ℕ) (g : Game) (i : Input) → Held p q n g → (p + 1) % 8 ≡ n / 2 % 8
+  → Held ((p + 1) % 8) q n (played g i 0)
+held-played-one p q n g i h beat =
+  let chance = shuffled-byte g.chance h.2 h.3 in
+  elim (either (leb 128 g.idle)) [
+    inl asleep ↦
+      let same : played g i 0 ≡ record g { chance = shuffled g.chance } = grind_qf only asleep in
+      subst (Held ((p + 1) % 8) q n) (sym same)
+        ( h.0, h.1, chance.0, chance.1, h.4, h.5
+        , fair-asleep g.wait g.idle p ((p + 1) % 8) g.one (at-least 128 g.idle asleep) h.6, h.7 )
+  | inr awake ↦
+      let idle = cond (woken g i g.one) 0x0C g.idle in
+      let turn : played g i 0
+          ≡ record g { one = drove g.wait g.game g.count g.chance i (stick i 0) g.one; idle = idle; chance = shuffled g.chance } =
+        grind_qf only awake in
+      subst (Held ((p + 1) % 8) q n) (sym turn)
+        ( h.0, h.1, chance.0, chance.1, woke-idle (woken g i g.one) g.idle h.4, h.5
+        , fair-drove g.wait g.game g.count g.chance i (stick i 0) p g.idle idle g.one
+            (subst (λ k. (p + 1) % 8 ≡ k / 2 % 8) (sym h.5) beat) (below 128 g.idle awake) h.6
+        , fair-idle g.wait g.idle idle q g.two (λ woke. below 128 g.idle awake) h.7 )
+  ]
+
+held-played-two : (p q n : ℕ) (g : Game) (i : Input) → Held p q n g → (q + 1) % 8 ≡ n / 2 % 8
+  → Held p ((q + 1) % 8) n (played g i 1)
+held-played-two p q n g i h beat =
+  let chance = shuffled-byte g.chance h.2 h.3 in
+  elim (either (leb 128 g.idle)) [
+    inl asleep ↦
+      let same : played g i 1 ≡ record g { chance = shuffled g.chance } = grind_qf only asleep in
+      subst (Held p ((q + 1) % 8) n) (sym same)
+        ( h.0, h.1, chance.0, chance.1, h.4, h.5
+        , h.6, fair-asleep g.wait g.idle q ((q + 1) % 8) g.two (at-least 128 g.idle asleep) h.7 )
+  | inr awake ↦
+      let idle = cond (woken g i g.two) 0x0C g.idle in
+      let turn : played g i 1
+          ≡ record g { two = drove g.wait g.game g.count g.chance i (stick i 1) g.two; idle = idle; chance = shuffled g.chance } =
+        grind_qf only awake in
+      subst (Held p ((q + 1) % 8) n) (sym turn)
+        ( h.0, h.1, chance.0, chance.1, woke-idle (woken g i g.two) g.idle h.4, h.5
+        , fair-idle g.wait g.idle idle p g.one (λ woke. below 128 g.idle awake) h.6
+        , fair-drove g.wait g.game g.count g.chance i (stick i 1) q g.idle idle g.two
+            (subst (λ k. (q + 1) % 8 ≡ k / 2 % 8) (sym h.5) beat) (below 128 g.idle awake) h.7 )
+  ]
+
+-- ---- The frame
+
+settled : (n p q : ℕ) (g : Game) → n < 256 → p ≡ phase 0 n → q ≡ phase 1 n → Held p q n g → Kept g
+settled n p q g byte phase_p phase_q h =
+  let count : g.count ≡ n = h.5 in
+  ( omega only (count, byte)
+  , subst (λ k. Held (phase 0 k) (phase 1 k) k g) (sym count)
+      (subst (λ a. Held a (phase 1 n) n g) phase_p (subst (λ b. Held p b n g) phase_q h)) )
+
+pub kept-frame : Slow → (g : Game) (i : Input) → Kept g → Kept (frame g i)
+kept-frame slow g i kept =
+  let n = g.count in
+  let p = phase 0 n in
+  let q = phase 1 n in
+  let next = (n + 1) % 256 in
+  let h = kept.1 in
+  let ticked_h = held-ticked p q n g h in
+  elim (either (resets g i (active g))) [
+    inl press ↦
+      let path : frame g i ≡ reset (ticked g) = grind_qf only (press, h.2) in
+      subst Kept (sym path)
+        (settled next (phase 0 next) (phase 1 next) (reset (ticked g)) omega refl refl
+          (held-reset p q next (phase 0 next) (phase 1 next) (ticked g) ticked_h))
+  | inr free ↦
+      let m = counted (selected (ticked g) i) in
+      let hm = held-counted slow p q next (selected (ticked g) i) omega omega
+        (held-selected p q next (ticked g) i ticked_h) in
+      let goes : frame g i ≡ played m i (active g) = grind_qf only free in
+      elim (either (eqb (n % 2) 0)) [
+        inl even ↦
+          let first : n % 2 ≡ 0 = zero-is (n % 2) even in
+          let beat : (p + 1) % 8 ≡ next / 2 % 8 = omega only (first, kept.0) in
+          let phase_p : (p + 1) % 8 ≡ phase 0 next = omega only (first, kept.0) in
+          let phase_q : q ≡ phase 1 next = omega only (first, kept.0) in
+          subst Kept (sym (goes ∙ ap (λ x. played m i x) first))
+            (settled next ((p + 1) % 8) q (played m i 0) omega phase_p phase_q (held-played-one p q next m i hm beat))
+      | inr odd ↦
+          let second : n % 2 ≡ 1 = grind_qf only odd in
+          let beat : (q + 1) % 8 ≡ next / 2 % 8 = omega only (second, kept.0) in
+          let phase_p : p ≡ phase 0 next = omega only (second, kept.0) in
+          let phase_q : (q + 1) % 8 ≡ phase 1 next = omega only (second, kept.0) in
+          subst Kept (sym (goes ∙ ap (λ x. played m i x) second))
+            (settled next p ((q + 1) % 8) (played m i 1) omega phase_p phase_q (held-played-two p q next m i hm beat))
+      ]
+  ]
+
+-- ---- Power-on, and what the invariant gives
+
+pub kept-start : Kept power_on
+kept-start =
+  ( omega
+  , ( omega, omega, omega, omega, omega, refl
+    , ( (omega, omega, omega, omega, λ on. absurd (omega only on))
+      , λ clean. (λ wait. absurd (omega only wait), λ race. (λ on. absurd (omega only on), λ off. inl omega)) )
+    , ( (omega, omega, omega, omega, λ on. absurd (omega only on))
+      , λ clean. (λ wait. absurd (omega only wait), λ race. (λ on. absurd (omega only on), λ off. inl omega)) ) ) )
+
+fair-safe : (w idle p : ℕ) (c : Car) → Fair w idle p c → Safe c
+fair-safe w idle p c fair clean over =
+  let was = fair.1 clean in
+  elim (either (eqb w 0)) [
+    inr counting ↦ absurd (omega only ((was.0 (zero-not w counting)).3, over))
+  | inl go ↦
+      let raced = was.1 (zero-is w go) in
+      elim (either (eqb c.off 0)) [
+        inl on ↦ absurd (omega only ((raced.0 (zero-is c.off on)).1, over))
+      | inr off ↦
+          elim (raced.1 (zero-not c.off off)) [
+            inl short ↦ absurd (omega only (short, over))
+          | inr shown ↦ shown
+          ]
+      ]
+  ]
+
+pub kept-safe : (g : Game) → Kept g → Safe g.one × Safe g.two
+kept-safe g kept =
+  let h = kept.1 in
+  ( fair-safe g.wait g.idle (phase 0 g.count) g.one h.6, fair-safe g.wait g.idle (phase 1 g.count) g.two h.7 )
+
+pub kept-tidy : (g : Game) → Kept g → Tidy g
+kept-tidy g kept =
+  let h = kept.1 in
+  let one = h.6 in
+  let two = h.7 in
+  let base_one = one.0 in
+  let base_two = two.0 in
+  (h.0, h.1, λ none. absurd (omega only (none, h.2)), (base_one.0, base_one.4), (base_two.0, base_two.4))

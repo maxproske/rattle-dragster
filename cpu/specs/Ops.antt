@@ -1,0 +1,188 @@
+-- Arithmetic, logic and flags of the NMOS 6502, on numbers. A byte is a ℕ below 256.
+--
+-- To check against: the MOS MCS6500 programming manual; http://www.6502.org/tutorials/decimal_mode.html
+-- (Bruce Clark, for decimal mode on the NMOS chip); https://www.nesdev.org/6502_cpu.txt.
+-- The layout borrows from ratnes's specs/Ops.antt (MIT, see LICENSE); decimal mode is new.
+from RattleGenerated.Prelude use
+    Bool, bit_and, bit_or, bit_xor, cond, eqb, false, leb, ltb, not, pos, true, ℕ, ℤ,
+    ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌
+from RattleIntegers.Integer use ltb_ℤ
+from Rattle.cpu.types use
+    Cpu, Read, Ora, And, Eor, Adc, Sbc, Cmp, Cpx, Cpy, Bit, Lda, Ldx, Ldy,
+    Reg, RegA, RegX, RegY, Modify, Asl, Lsr, Rol, Ror, Inc, Dec,
+    Implied, Clc, Sec, Cli, Sei, Clv, Cld, Sed, Tax, Tay, Txa, Tya, Tsx, Txs, Inx, Iny, Dex, Dey, Nop,
+    Cond, Bpl, Bmi, Bvc, Bvs, Bcc, Bcs, Bne, Beq
+
+abbrev pub b2n : Bool → ℕ
+b2n b = cond b 1 0
+
+-- Bit k of a byte.
+abbrev pub bit : ℕ → ℕ → Bool
+bit k v = eqb (v / k % 2) 1
+
+-- A byte read as a signed number, from -128 to 127.
+abbrev pub signed : ℕ → ℤ
+signed v = cond (ltb v 128) (pos v) (pos v -ℤ pos 256)
+
+-- Whether a signed result fits a byte. The V flag says that it didn't.
+abbrev pub fits : ℤ → Bool
+fits r = not (ltb_ℤ r (pos 0 -ℤ pos 128)) && not (ltb_ℤ (pos 127) r)
+
+-- Z and N follow most results.
+abbrev pub set_nz : Cpu → ℕ → Cpu
+set_nz c v = record c { zero = eqb v 0; negative = leb 128 v }
+
+-- ---- ADC
+
+abbrev pub adc_binary : Cpu → ℕ → Cpu
+adc_binary c m =
+  let sum = c.a + m + b2n c.carry in
+  record c {
+    a = sum % 256;
+    carry = leb 256 sum;
+    zero = eqb (sum % 256) 0;
+    overflow = not (fits (signed c.a +ℤ signed m +ℤ pos (b2n c.carry)));
+    negative = leb 128 (sum % 256);
+  }
+
+-- Decimal mode adds the low digits, then the high ones, and corrects each that passes 9.
+-- On the NMOS chip N and V come from the sum before the high digit is corrected, and Z
+-- from the binary sum (Clark, appendix A, sequences 1 and 2).
+abbrev pub adc_decimal : Cpu → ℕ → Cpu
+adc_decimal c m =
+  let low = c.a % 16 + m % 16 + b2n c.carry in
+  let low_fixed = cond (leb 10 low) ((low + 6) % 16 + 16) low in
+  let sum = c.a / 16 * 16 + m / 16 * 16 + low_fixed in
+  let fixed = cond (leb 160 sum) (sum + 96) sum in
+  record c {
+    a = fixed % 256;
+    carry = leb 256 fixed;
+    zero = eqb ((c.a + m + b2n c.carry) % 256) 0;
+    overflow = not (fits (signed (c.a / 16 * 16) +ℤ signed (m / 16 * 16) +ℤ pos low_fixed));
+    negative = leb 128 (sum % 256);
+  }
+
+-- ---- SBC. The carry flag is the borrow, upside down.
+
+abbrev pub sbc_binary : Cpu → ℕ → Cpu
+sbc_binary c m =
+  let borrow = 1 - b2n c.carry in
+  let difference = (c.a + 256 - m - borrow) % 256 in
+  record c {
+    a = difference;
+    carry = leb (m + borrow) c.a;
+    zero = eqb difference 0;
+    overflow = not (fits (signed c.a -ℤ signed m -ℤ pos borrow));
+    negative = leb 128 difference;
+  }
+
+-- In decimal mode the NMOS chip sets every flag as the binary subtraction does, and only
+-- A differs (Clark, appendix A, sequence 3). There, with signed numbers:
+--   AL = (A & 15) - (M & 15) - borrow;  if AL < 0 then AL = ((AL - 6) & 15) - 16
+--   R = (A & 240) - (M & 240) + AL;     if R < 0 then R = R - 96;   A = R & 255
+-- Here `low` is AL + 16 and `high` is R + 256, so that no number is negative.
+abbrev pub sbc_decimal : Cpu → ℕ → Cpu
+sbc_decimal c m =
+  let borrow = 1 - b2n c.carry in
+  let low = 16 + c.a % 16 - m % 16 - borrow in
+  let low_fixed = cond (ltb low 16) ((low + 10) % 16) low in
+  let high = 256 + c.a / 16 * 16 + low_fixed - m / 16 * 16 - 16 in
+  let fixed = cond (ltb high 256) (high + 160) high in
+  record (sbc_binary c m) { a = fixed % 256 }
+
+-- ---- Instructions that read one byte
+
+-- CMP, CPX and CPY subtract without borrow and keep only the flags.
+abbrev pub compare : Cpu → ℕ → ℕ → Cpu
+compare c r m = record c { carry = leb m r; zero = eqb r m; negative = leb 128 ((r + 256 - m) % 256) }
+
+abbrev pub load_a : Cpu → ℕ → Cpu
+load_a c v = set_nz (record c { a = v }) v
+
+abbrev pub alu : Read → Cpu → ℕ → Cpu
+alu Ora c m = load_a c (bit_or c.a m)
+alu And c m = load_a c (bit_and c.a m)
+alu Eor c m = load_a c (bit_xor c.a m)
+alu Adc c m = cond c.decimal (adc_decimal c m) (adc_binary c m)
+alu Sbc c m = cond c.decimal (sbc_decimal c m) (sbc_binary c m)
+alu Cmp c m = compare c c.a m
+alu Cpx c m = compare c c.x m
+alu Cpy c m = compare c c.y m
+alu Bit c m = record c { zero = eqb (bit_and c.a m) 0; overflow = bit 64 m; negative = bit 128 m }
+alu Lda c m = load_a c m
+alu Ldx c m = set_nz (record c { x = m }) m
+alu Ldy c m = set_nz (record c { y = m }) m
+
+-- ---- Instructions that change a byte in place
+
+-- The new byte.
+abbrev pub changed : Modify → Cpu → ℕ → ℕ
+changed Asl c m = m * 2 % 256
+changed Lsr c m = m / 2
+changed Rol c m = (m * 2 + b2n c.carry) % 256
+changed Ror c m = m / 2 + b2n c.carry * 128
+changed Inc c m = (m + 1) % 256
+changed Dec c m = (m + 255) % 256
+
+-- The bit that a shift pushes out goes to C. INC and DEC leave C alone.
+abbrev pub pushed_out : Modify → Cpu → ℕ → Bool
+pushed_out Asl c m = leb 128 m
+pushed_out Lsr c m = bit 1 m
+pushed_out Rol c m = leb 128 m
+pushed_out Ror c m = bit 1 m
+pushed_out Inc c m = c.carry
+pushed_out Dec c m = c.carry
+
+abbrev pub modify : Modify → Cpu → ℕ → Cpu
+modify op c m = set_nz (record c { carry = pushed_out op c m }) (changed op c m)
+
+-- ---- One-byte instructions
+
+abbrev pub implied : Implied → Cpu → Cpu
+implied Clc c = record c { carry = false }
+implied Sec c = record c { carry = true }
+implied Cli c = record c { irq_off = false }
+implied Sei c = record c { irq_off = true }
+implied Clv c = record c { overflow = false }
+implied Cld c = record c { decimal = false }
+implied Sed c = record c { decimal = true }
+implied Tax c = set_nz (record c { x = c.a }) c.a
+implied Tay c = set_nz (record c { y = c.a }) c.a
+implied Txa c = load_a c c.x
+implied Tya c = load_a c c.y
+implied Tsx c = set_nz (record c { x = c.s }) c.s
+implied Txs c = record c { s = c.x }
+implied Inx c = set_nz (record c { x = (c.x + 1) % 256 }) ((c.x + 1) % 256)
+implied Iny c = set_nz (record c { y = (c.y + 1) % 256 }) ((c.y + 1) % 256)
+implied Dex c = set_nz (record c { x = (c.x + 255) % 256 }) ((c.x + 255) % 256)
+implied Dey c = set_nz (record c { y = (c.y + 255) % 256 }) ((c.y + 255) % 256)
+implied Nop c = c
+
+abbrev pub register : Reg → Cpu → ℕ
+register RegA c = c.a
+register RegX c = c.x
+register RegY c = c.y
+
+abbrev pub taken : Cond → Cpu → Bool
+taken Bpl c = not c.negative
+taken Bmi c = c.negative
+taken Bvc c = not c.overflow
+taken Bvs c = c.overflow
+taken Bcc c = not c.carry
+taken Bcs c = c.carry
+taken Bne c = not c.zero
+taken Beq c = c.zero
+
+-- ---- The flags as a byte, NV1BDIZC. Bit 5 is always 1 there. Bit 4, B, is in no
+-- register: PHP and BRK push it as 1 (an interrupt would push 0), and pulls drop it.
+
+abbrev pub status : Cpu → ℕ
+status c =
+  b2n c.negative * 128 + b2n c.overflow * 64 + 32 + 16
+    + b2n c.decimal * 8 + b2n c.irq_off * 4 + b2n c.zero * 2 + b2n c.carry
+
+abbrev pub with_status : Cpu → ℕ → Cpu
+with_status c p = record c {
+    carry = bit 1 p; zero = bit 2 p; irq_off = bit 4 p; decimal = bit 8 p;
+    overflow = bit 64 p; negative = bit 128 p;
+  }

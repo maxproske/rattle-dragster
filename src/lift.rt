@@ -1,0 +1,1054 @@
+//! The lift: a checker that runs the cartridge's code on states that are only partly known.
+//!
+//! specs/Abstract.antt says what a step on such a state is, and each function here is proved
+//! equal to its part of that. proofs/Sound.antt proves that the step covers the processor's.
+use crate::frame::{power_on, view, Car, Game};
+use cpu::{decode, Cond, Cpu, Implied, Instr, Mode, Modify, Read, Reg};
+
+ghost { from native.List use get_elem?, get_or, replicate, set };
+ghost { from Rattle.cpu.specs.Step use ahead, bytes, high, low, stack, target, word };
+
+/// A byte of RAM: not written since the run began, known, or unknown.
+#[derive(Clone, Copy)]
+pub enum Cell {
+    Kept,
+    Byte(u8),
+    Lost,
+}
+
+/// The machine, as far as it is known. `None` is a register or flag that could be anything.
+#[derive(Clone, Copy)]
+pub struct State {
+    pub pc: u16,
+    pub a: Option<u8>,
+    pub x: Option<u8>,
+    pub y: Option<u8>,
+    pub s: Option<u8>,
+    pub carry: Option<bool>,
+    pub zero: Option<bool>,
+    pub decimal: Option<bool>,
+    pub overflow: Option<bool>,
+    pub negative: Option<bool>,
+    pub ram: [Cell; 128],
+}
+
+/// What a state at the end of a run has to say: the first picture, the bytes that the
+/// picture leaves alone, or all that a given state says of the game's bytes.
+#[derive(Clone, Copy)]
+pub enum Goal {
+    Boot,
+    Draw,
+    Block(State),
+}
+
+/// What one instruction leads to.
+#[derive(Clone, Copy)]
+pub enum Next {
+    Stuck,
+    One(State),
+    Two(State, State),
+}
+
+#[total]
+fn cell_value(c: Cell) -> Option<u8>
+    ensures { result ≡ specs.cell_value c }
+{
+    match c {
+        Cell::Byte(v) => Some(v),
+        _ => None,
+    }
+}
+
+#[total]
+fn as_cell(v: Option<u8>) -> Cell
+    ensures { result ≡ specs.as_cell v }
+{
+    match v {
+        Some(v) => Cell::Byte(v),
+        None => Cell::Lost,
+    }
+}
+
+#[total]
+fn look(rom: &[u8], s: &State, addr: Option<u16>) -> Option<u8>
+    ensures { result ≡ specs.peek rom.now s.now addr }
+{
+    match addr {
+        None => None,
+        Some(addr) => {
+            let pins = addr % 8192;
+            if pins / 4096 % 2 == 1 {
+                let at = (pins % 2048) as usize;
+                if at < rom.len() { Some(rom[at]) } else { Some(0) }
+            } else if pins / 128 % 2 == 1 && pins / 512 % 2 == 0 {
+                cell_value(s.ram[(pins % 128) as usize])
+            } else {
+                None
+            }
+        }
+    }
+}
+
+#[total]
+fn write(s: State, addr: u16, v: Option<u8>) -> State
+    ensures { result ≡ specs.write s addr v }
+{
+    let pins = addr % 8192;
+    if pins / 4096 % 2 == 0 && pins / 128 % 2 == 1 && pins / 512 % 2 == 0 {
+        let mut t = s;
+        t.ram[(pins % 128) as usize] = as_cell(v);
+        t
+    } else {
+        s
+    }
+}
+
+#[total]
+fn operand(rom: &[u8], s: &State, k: u16) -> Option<u8>
+    ensures { result ≡ specs.operand rom.now s.now k }
+{
+    look(rom, s, Some(s.pc.wrapping_add(k)))
+}
+
+#[total]
+fn in_page(base: Option<u8>, index: Option<u8>) -> Option<u16>
+    ensures { result ≡ specs.on2 (specs.within 256) base index }
+{
+    match (base, index) {
+        (Some(b), Some(i)) => Some(b.wrapping_add(i) as u16),
+        _ => None,
+    }
+}
+
+#[total]
+fn indexed(base: Option<u16>, index: Option<u8>) -> Option<u16>
+    ensures { result ≡ specs.on2 (specs.within 65536) base index }
+{
+    match (base, index) {
+        (Some(b), Some(i)) => Some(b.wrapping_add(i as u16)),
+        _ => None,
+    }
+}
+
+#[total]
+fn a_word(l: Option<u8>, h: Option<u8>) -> Option<u16>
+    ensures { result ≡ specs.on2 word l h }
+{
+    match (l, h) {
+        (Some(l), Some(h)) => Some((h as u16) * 256 + l as u16),
+        _ => None,
+    }
+}
+
+#[total]
+fn next_in_page(at: Option<u16>) -> Option<u16>
+    ensures { result ≡ specs.on1 specs.next_in_page at }
+{
+    match at {
+        Some(at) => Some((at % 256 + 1) % 256),
+        None => None,
+    }
+}
+
+#[total]
+fn a_find(rom: &[u8], mode: Mode, s: &State) -> Option<u16>
+    ensures { result ≡ specs.a_find rom.now mode s.now }
+{
+    match mode {
+        Mode::Zp => match operand(rom, s, 1) {
+            Some(at) => Some(at as u16),
+            None => None,
+        },
+        Mode::ZpX => in_page(operand(rom, s, 1), s.x),
+        Mode::ZpY => in_page(operand(rom, s, 1), s.y),
+        Mode::Abs => a_word(operand(rom, s, 1), operand(rom, s, 2)),
+        Mode::AbsX => indexed(a_word(operand(rom, s, 1), operand(rom, s, 2)), s.x),
+        Mode::AbsY => indexed(a_word(operand(rom, s, 1), operand(rom, s, 2)), s.y),
+        Mode::IndX => {
+            let at = in_page(operand(rom, s, 1), s.x);
+            a_word(look(rom, s, at), look(rom, s, next_in_page(at)))
+        }
+        Mode::IndY => {
+            let at = match operand(rom, s, 1) {
+                Some(at) => Some(at as u16),
+                None => None,
+            };
+            indexed(a_word(look(rom, s, at), look(rom, s, next_in_page(at))), s.y)
+        }
+    }
+}
+
+#[total]
+fn a_set_nz(s: State, v: Option<u8>) -> State
+    ensures { result ≡ specs.a_set_nz s v }
+{
+    match v {
+        Some(v) => State { zero: Some(v == 0), negative: Some(v >= 128), ..s },
+        None => State { zero: None, negative: None, ..s },
+    }
+}
+
+#[total]
+fn added(op: Read, a: u8, m: u8, carry: bool, decimal: bool) -> Cpu
+    ensures { result ≡ specs.added op a m carry decimal }
+{
+    let mut k = Cpu {
+        a, x: 0, y: 0, s: 0, pc: 0, carry, zero: false, irq_off: false, decimal, overflow: false, negative: false,
+    };
+    cpu::alu(&mut k, op, m);
+    k
+}
+
+#[total]
+fn a_add(op: Read, s: State, m: Option<u8>) -> State
+    ensures { result ≡ specs.a_add op s m }
+{
+    match (s.a, m, s.carry, s.decimal) {
+        (Some(a), Some(m), Some(c), Some(d)) => {
+            let k = added(op, a, m, c, d);
+            State { a: Some(k.a), carry: Some(k.carry), zero: Some(k.zero), overflow: Some(k.overflow), negative: Some(k.negative), ..s }
+        }
+        _ => State { a: None, carry: None, zero: None, overflow: None, negative: None, ..s },
+    }
+}
+
+#[total]
+fn a_compare(s: State, r: Option<u8>, m: Option<u8>) -> State
+    ensures { result ≡ specs.a_compare s r m }
+{
+    match (r, m) {
+        (Some(r), Some(m)) => State {
+            carry: Some(r >= m), zero: Some(r == m), negative: Some(r.wrapping_sub(m) >= 128), ..s
+        },
+        _ => State { carry: None, zero: None, negative: None, ..s },
+    }
+}
+
+#[total]
+fn a_alu(op: Read, s: State, m: Option<u8>) -> State
+    ensures { result ≡ specs.a_alu op s m }
+{
+    match op {
+        Read::Ora => {
+            let v = match (s.a, m) {
+                (Some(a), Some(m)) => Some(a | m),
+                _ => None,
+            };
+            a_set_nz(State { a: v, ..s }, v)
+        }
+        Read::And => {
+            let v = match (s.a, m) {
+                (Some(a), Some(m)) => Some(a & m),
+                _ => None,
+            };
+            a_set_nz(State { a: v, ..s }, v)
+        }
+        Read::Eor => {
+            let v = match (s.a, m) {
+                (Some(a), Some(m)) => Some(a ^ m),
+                _ => None,
+            };
+            a_set_nz(State { a: v, ..s }, v)
+        }
+        Read::Adc => a_add(op, s, m),
+        Read::Sbc => a_add(op, s, m),
+        Read::Cmp => a_compare(s, s.a, m),
+        Read::Cpx => a_compare(s, s.x, m),
+        Read::Cpy => a_compare(s, s.y, m),
+        Read::Bit => {
+            let zero = match (s.a, m) {
+                (Some(a), Some(m)) => Some(a & m == 0),
+                _ => None,
+            };
+            match m {
+                Some(m) => State { zero, overflow: Some(m / 64 % 2 == 1), negative: Some(m / 128 % 2 == 1), ..s },
+                None => State { zero, overflow: None, negative: None, ..s },
+            }
+        }
+        Read::Lda => a_set_nz(State { a: m, ..s }, m),
+        Read::Ldx => a_set_nz(State { x: m, ..s }, m),
+        Read::Ldy => a_set_nz(State { y: m, ..s }, m),
+    }
+}
+
+#[total]
+fn turned(op: Modify, m: u8, carry: bool) -> u8
+    ensures { result ≡ specs.turned op m carry }
+{
+    let mut k = Cpu {
+        a: 0, x: 0, y: 0, s: 0, pc: 0, carry, zero: false, irq_off: false, decimal: false, overflow: false, negative: false,
+    };
+    cpu::modify(&mut k, op, m)
+}
+
+#[total]
+fn a_changed(op: Modify, s: &State, m: Option<u8>) -> Option<u8>
+    ensures { result ≡ specs.a_changed op s.now m }
+{
+    match m {
+        None => match op {
+            Modify::Asl => None,
+            Modify::Lsr => None,
+            Modify::Rol => None,
+            Modify::Ror => None,
+            Modify::Inc => None,
+            Modify::Dec => None,
+        },
+        Some(m) => match op {
+            Modify::Asl => Some(turned(op, m, false)),
+            Modify::Lsr => Some(turned(op, m, false)),
+            Modify::Rol => match s.carry {
+                Some(c) => Some(turned(op, m, c)),
+                None => None,
+            },
+            Modify::Ror => match s.carry {
+                Some(c) => Some(turned(op, m, c)),
+                None => None,
+            },
+            Modify::Inc => Some(turned(op, m, false)),
+            Modify::Dec => Some(turned(op, m, false)),
+        },
+    }
+}
+
+#[total]
+fn a_pushed_out(op: Modify, s: &State, m: Option<u8>) -> Option<bool>
+    ensures { result ≡ specs.a_pushed_out op s.now m }
+{
+    match op {
+        Modify::Asl => match m { Some(m) => Some(m >= 128), None => None },
+        Modify::Lsr => match m { Some(m) => Some(m / 1 % 2 == 1), None => None },
+        Modify::Rol => match m { Some(m) => Some(m >= 128), None => None },
+        Modify::Ror => match m { Some(m) => Some(m / 1 % 2 == 1), None => None },
+        Modify::Inc => s.carry,
+        Modify::Dec => s.carry,
+    }
+}
+
+#[total]
+fn a_modify(op: Modify, s: State, m: Option<u8>) -> State
+    ensures { result ≡ specs.a_modify op s m }
+{
+    let carry = a_pushed_out(op, &s, m);
+    let v = a_changed(op, &s, m);
+    a_set_nz(State { carry, ..s }, v)
+}
+
+#[total]
+fn up(v: Option<u8>) -> Option<u8>
+    ensures { result ≡ specs.on1 specs.up v }
+{
+    match v { Some(v) => Some(v.wrapping_add(1)), None => None }
+}
+
+#[total]
+fn down(v: Option<u8>) -> Option<u8>
+    ensures { result ≡ specs.on1 specs.down v }
+{
+    match v { Some(v) => Some(v.wrapping_sub(1)), None => None }
+}
+
+#[total]
+fn a_implied(op: Implied, s: State) -> State
+    ensures { result ≡ specs.a_implied op s }
+{
+    match op {
+        Implied::Clc => State { carry: Some(false), ..s },
+        Implied::Sec => State { carry: Some(true), ..s },
+        Implied::Cli => s,
+        Implied::Sei => s,
+        Implied::Clv => State { overflow: Some(false), ..s },
+        Implied::Cld => State { decimal: Some(false), ..s },
+        Implied::Sed => State { decimal: Some(true), ..s },
+        Implied::Tax => a_set_nz(State { x: s.a, ..s }, s.a),
+        Implied::Tay => a_set_nz(State { y: s.a, ..s }, s.a),
+        Implied::Txa => a_set_nz(State { a: s.x, ..s }, s.x),
+        Implied::Tya => a_set_nz(State { a: s.y, ..s }, s.y),
+        Implied::Tsx => a_set_nz(State { x: s.s, ..s }, s.s),
+        Implied::Txs => State { s: s.x, ..s },
+        Implied::Inx => { let v = up(s.x); a_set_nz(State { x: v, ..s }, v) }
+        Implied::Iny => { let v = up(s.y); a_set_nz(State { y: v, ..s }, v) }
+        Implied::Dex => { let v = down(s.x); a_set_nz(State { x: v, ..s }, v) }
+        Implied::Dey => { let v = down(s.y); a_set_nz(State { y: v, ..s }, v) }
+        Implied::Nop => s,
+    }
+}
+
+#[total]
+fn a_register(reg: Reg, s: &State) -> Option<u8>
+    ensures { result ≡ specs.a_register reg s.now }
+{
+    match reg {
+        Reg::RegA => s.a,
+        Reg::RegX => s.x,
+        Reg::RegY => s.y,
+    }
+}
+
+#[total]
+fn flipped(f: Option<bool>) -> Option<bool>
+    ensures { result ≡ specs.on1 not f }
+{
+    match f { Some(f) => Some(!f), None => None }
+}
+
+#[total]
+fn a_taken(test: Cond, s: &State) -> Option<bool>
+    ensures { result ≡ specs.a_taken test s.now }
+{
+    match test {
+        Cond::Bpl => flipped(s.negative),
+        Cond::Bmi => s.negative,
+        Cond::Bvc => flipped(s.overflow),
+        Cond::Bvs => s.overflow,
+        Cond::Bcc => flipped(s.carry),
+        Cond::Bcs => s.carry,
+        Cond::Bne => flipped(s.zero),
+        Cond::Beq => s.zero,
+    }
+}
+
+#[total]
+fn size(mode: Mode) -> u16
+    ensures { result ≡ bytes mode }
+{
+    match mode {
+        Mode::Abs => 3,
+        Mode::AbsX => 3,
+        Mode::AbsY => 3,
+        _ => 2,
+    }
+}
+
+#[total]
+fn on(s: State, k: u16) -> State
+    ensures { result ≡ specs.on s k }
+{
+    State { pc: s.pc.wrapping_add(k), ..s }
+}
+
+#[total]
+fn branch_target(from: u16, distance: u8) -> u16
+    ensures { result ≡ target from distance }
+{
+    if distance >= 128 {
+        from.wrapping_add(distance as u16).wrapping_add(0xFF00)
+    } else {
+        from.wrapping_add(distance as u16)
+    }
+}
+
+#[total]
+fn stack_at(sp: u8) -> u16
+    ensures { result ≡ stack sp }
+{
+    256 + sp as u16
+}
+
+#[total]
+fn a_exec(rom: &[u8], instr: Instr, s: State) -> Next
+    ensures { result ≡ specs.a_exec rom.now instr s }
+{
+    match instr {
+        Instr::ReadImm(op) => Next::One(on(a_alu(op, s, operand(rom, &s, 1)), 2)),
+        Instr::ReadMem(op, mode) => {
+            let m = look(rom, &s, a_find(rom, mode, &s));
+            Next::One(on(a_alu(op, s, m), size(mode)))
+        }
+        Instr::Store(reg, mode) => match a_find(rom, mode, &s) {
+            None => Next::Stuck,
+            Some(addr) => Next::One(on(write(s, addr, a_register(reg, &s)), size(mode))),
+        },
+        Instr::ModifyMem(op, mode) => match a_find(rom, mode, &s) {
+            None => Next::Stuck,
+            Some(addr) => {
+                let old = look(rom, &s, Some(addr));
+                let new = a_changed(op, &s, old);
+                Next::One(on(a_modify(op, write(write(s, addr, old), addr, new), old), size(mode)))
+            }
+        },
+        Instr::ModifyA(op) => {
+            let v = a_changed(op, &s, s.a);
+            let t = a_modify(op, s, s.a);
+            Next::One(on(State { a: v, ..t }, 1))
+        }
+        Instr::OneByte(op) => Next::One(on(a_implied(op, s), 1)),
+        Instr::Branch(test) => match operand(rom, &s, 1) {
+            None => Next::Stuck,
+            Some(distance) => {
+                let there = State { pc: branch_target(s.pc.wrapping_add(2), distance), ..s };
+                match a_taken(test, &s) {
+                    None => Next::Two(there, on(s, 2)),
+                    Some(taken) => Next::One(if taken { there } else { on(s, 2) }),
+                }
+            }
+        },
+        Instr::Jmp => match a_word(operand(rom, &s, 1), operand(rom, &s, 2)) {
+            None => Next::Stuck,
+            Some(addr) => Next::One(State { pc: addr, ..s }),
+        },
+        Instr::Jsr => match s.s {
+            None => Next::Stuck,
+            Some(sp) => {
+                let back = s.pc.wrapping_add(2);
+                let pushed = write(
+                    write(s, stack_at(sp), Some((back / 256) as u8)),
+                    stack_at(sp.wrapping_add(255)),
+                    Some((back % 256) as u8),
+                );
+                match a_word(operand(rom, &s, 1), look(rom, &pushed, Some(back))) {
+                    None => Next::Stuck,
+                    Some(addr) => Next::One(State { s: Some(sp.wrapping_add(254)), pc: addr, ..pushed }),
+                }
+            }
+        },
+        Instr::Rts => match s.s {
+            None => Next::Stuck,
+            Some(sp) => {
+                let l = look(rom, &s, Some(stack_at(sp.wrapping_add(1))));
+                let h = look(rom, &s, Some(stack_at(sp.wrapping_add(2))));
+                match a_word(l, h) {
+                    None => Next::Stuck,
+                    Some(back) => Next::One(State { s: Some(sp.wrapping_add(2)), pc: back.wrapping_add(1), ..s }),
+                }
+            }
+        },
+        _ => Next::Stuck,
+    }
+}
+
+/// One instruction on a partly known state.
+#[total]
+pub fn a_step(rom: &[u8], s: State) -> Next
+    ensures { result ≡ specs.a_step rom.now s }
+{
+    match look(rom, &s, Some(s.pc)) {
+        None => Next::Stuck,
+        Some(opcode) => match decode(opcode) {
+            None => Next::Stuck,
+            Some(instr) => a_exec(rom, instr, s),
+        },
+    }
+}
+
+// ---- A set of states that the run cannot leave
+
+#[total]
+fn byte_under(t: Option<u8>, u: Option<u8>) -> bool
+    ensures { result ≡ specs.byte_under t u }
+{
+    match u {
+        None => true,
+        Some(v) => match t {
+            None => false,
+            Some(w) => w == v,
+        },
+    }
+}
+
+#[total]
+fn flag_under(t: Option<bool>, u: Option<bool>) -> bool
+    ensures { result ≡ specs.flag_under t u }
+{
+    match u {
+        None => true,
+        Some(v) => match t {
+            None => false,
+            Some(w) => if w { v } else { !v },
+        },
+    }
+}
+
+#[total]
+fn cell_under(t: Cell, u: Cell) -> bool
+    ensures { result ≡ specs.cell_under t u }
+{
+    match u {
+        Cell::Lost => true,
+        Cell::Kept => match t {
+            Cell::Kept => true,
+            _ => false,
+        },
+        Cell::Byte(v) => match t {
+            Cell::Byte(w) => w == v,
+            _ => false,
+        },
+    }
+}
+
+/// Whether `u` says of a machine all that `t` says.
+#[total]
+pub fn under(t: &State, u: &State) -> bool
+    ensures { result ≡ true → specs.Under t.now u.now }
+{
+    if u.pc != t.pc || !byte_under(t.a, u.a) || !byte_under(t.x, u.x) || !byte_under(t.y, u.y) || !byte_under(t.s, u.s) {
+        return false;
+    }
+    if !flag_under(t.carry, u.carry)
+        || !flag_under(t.zero, u.zero)
+        || !flag_under(t.decimal, u.decimal)
+        || !flag_under(t.overflow, u.overflow)
+        || !flag_under(t.negative, u.negative)
+    {
+        return false;
+    }
+    let mut j = 0;
+    while j < 128 {
+        if !cell_under(t.ram[j], u.ram[j]) {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+/// Whether the successor `t` is under the state of the set at `at`, and not at `avoid`.
+#[total]
+fn into(seen: &[State], t: &State, at: usize, top: u16, avoid: u16) -> bool
+    ensures { result ≡ true → specs.Into seen.now top avoid t.now }
+{
+    if t.pc != top && t.pc == avoid {
+        return false;
+    }
+    if at >= seen.len() {
+        return false;
+    }
+    under(t, &seen[at])
+}
+
+#[total]
+fn same_car(a: &Car, b: &Car) -> bool
+    ensures { result ≡ true → a.now ≡ b.now }
+{
+    a.tach == b.tach
+        && a.lane == b.lane
+        && a.high == b.high
+        && a.mid == b.mid
+        && a.low == b.low
+        && a.far == b.far
+        && a.speed == b.speed
+        && a.part == b.part
+        && a.scrape == b.scrape
+        && a.gear == b.gear
+        && a.blown == b.blown
+        && a.off == b.off
+        && a.out == b.out
+        && a.shift == b.shift
+}
+
+#[total]
+fn same(a: &Game, b: &Game) -> bool
+    ensures { result ≡ true → a.now ≡ b.now }
+{
+    a.game == b.game
+        && a.count == b.count
+        && a.chance == b.chance
+        && a.wait == b.wait
+        && a.hold == b.hold
+        && a.idle == b.idle
+        && same_car(&a.one, &b.one)
+        && same_car(&a.two, &b.two)
+}
+
+/// Whether a state at the first picture is what `Boots` asks for.
+#[total]
+fn boot_good(s: &State) -> bool
+    ensures { result ≡ true → specs.BootGood s.now }
+{
+    match s.s {
+        Some(sp) => {
+            if sp != 0xFF {
+                return false;
+            }
+        }
+        None => return false,
+    }
+    match s.decimal {
+        Some(d) => {
+            if d {
+                return false;
+            }
+        }
+        None => return false,
+    }
+    let mut bytes: Vec<u8> = Vec::with_capacity(128);
+    let mut j = 0;
+    while j < 128 {
+        match s.ram[j] {
+            Cell::Byte(v) => bytes.push(v),
+            _ => return false,
+        }
+        j += 1;
+    }
+    bytes[0x0F] <= 1 && same(&view(&bytes), &power_on())
+}
+
+#[total]
+pub fn viewed(j: usize) -> bool
+    ensures { result ≡ specs.viewed j }
+{
+    j <= 2
+        || j == 0x0D
+        || j == 0x28
+        || j == 0x29
+        || j == 0x2B
+        || j == 0x2C
+        || j == 0x30
+        || (0x33 <= j && j <= 0x3B)
+        || (0x40 <= j && j <= 0x43)
+        || (0x4A <= j && j <= 0x4F)
+        || (0x52 <= j && j <= 0x57)
+}
+
+/// Whether a state after the picture is what `Draws` asks for.
+#[total]
+fn draw_good(s: &State) -> bool
+    ensures { result ≡ true → specs.DrawGood s.now }
+{
+    match s.s {
+        Some(sp) => {
+            if sp != 0xFF {
+                return false;
+            }
+        }
+        None => return false,
+    }
+    match s.decimal {
+        Some(d) => {
+            if d {
+                return false;
+            }
+        }
+        None => return false,
+    }
+    let mut j = 0;
+    while j < 128 {
+        if viewed(j) {
+            match s.ram[j] {
+                Cell::Kept => {}
+                _ => return false,
+            }
+        }
+        j += 1;
+    }
+    true
+}
+
+/// The bytes of RAM that the game's code after the picture goes by.
+#[total]
+pub fn cared(j: usize) -> bool
+    ensures { result ≡ specs.cared j }
+{
+    viewed(j) || j == 0x0F || j == 0x2D || j == 0x2E
+}
+
+/// Whether `u` says of the processor and of the game's bytes all that `t` says.
+#[total]
+fn near(t: &State, u: &State) -> bool
+    ensures { result ≡ true → specs.Near t.now u.now }
+{
+    if u.pc != t.pc || !byte_under(t.a, u.a) || !byte_under(t.x, u.x) || !byte_under(t.y, u.y) || !byte_under(t.s, u.s) {
+        return false;
+    }
+    if !flag_under(t.carry, u.carry)
+        || !flag_under(t.zero, u.zero)
+        || !flag_under(t.decimal, u.decimal)
+        || !flag_under(t.overflow, u.overflow)
+        || !flag_under(t.negative, u.negative)
+    {
+        return false;
+    }
+    let mut j = 0;
+    while j < 128 {
+        if cared(j) && !cell_under(t.ram[j], u.ram[j]) {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+#[total]
+fn good(goal: Goal, s: &State) -> bool
+    ensures { result ≡ true → specs.Good goal s.now }
+{
+    match goal {
+        Goal::Boot => boot_good(s),
+        Goal::Draw => draw_good(s),
+        Goal::Block(w) => near(s, &w),
+    }
+}
+
+/// Whether the state `s` is at `top` and good, or its step leads into the set.
+#[total]
+fn shut(rom: &[u8], seen: &[State], s: &State, first: usize, second: usize, top: u16, avoid: u16, goal: Goal) -> bool
+    ensures { result ≡ true → specs.Shut rom.now seen.now top avoid (specs.Good goal) s.now }
+{
+    if s.pc == top {
+        return good(goal, s);
+    }
+    match a_step(rom, *s) {
+        Next::Stuck => false,
+        Next::One(t) => into(seen, &t, first, top, avoid),
+        Next::Two(t, u) => into(seen, &t, first, top, avoid) && into(seen, &u, second, top, avoid),
+    }
+}
+
+/// Whether no run can leave the set except at `top`, in a good state. `first` and `second`
+/// say where to look in the set for each state's successors; they are only hints.
+#[total]
+pub fn closed(rom: &[u8], seen: &[State], first: &[usize], second: &[usize], top: u16, avoid: u16, goal: Goal) -> bool
+    ensures { result ≡ true → specs.Closed rom.now seen.now top avoid (specs.Good goal) }
+{
+    let mut k = 0;
+    while k < seen.len() {
+        let a = if k < first.len() { first[k] } else { 0 };
+        let b = if k < second.len() { second[k] } else { 0 };
+        if !shut(rom, seen, &seen[k], a, b, top, avoid, goal) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Whether the set is closed, and its first state says all that `start` says, and its
+/// second or its first all that `other` says.
+#[total]
+pub fn starts(
+    rom: &[u8],
+    seen: &[State],
+    first: &[usize],
+    second: &[usize],
+    start: &State,
+    other: &State,
+    top: u16,
+    avoid: u16,
+    goal: Goal,
+) -> bool
+    ensures {
+        result ≡ true →
+        ((s0 : types.lift-State) × (get_elem? seen.now 0 ≡ Some s0) × specs.Under start.now s0)
+        × ((k : ℕ) × (s1 : types.lift-State) × (get_elem? seen.now k ≡ Some s1) × specs.Under other.now s1)
+        × specs.Closed rom.now seen.now top avoid (specs.Good goal)
+    }
+{
+    if seen.len() == 0 || !under(start, &seen[0]) {
+        return false;
+    }
+    if seen.len() > 1 && under(other, &seen[1]) {
+        return closed(rom, seen, first, second, top, avoid, goal);
+    }
+    under(other, &seen[0]) && closed(rom, seen, first, second, top, avoid, goal)
+}
+
+// ---- A guess at the set. Nothing is claimed of the search: `closed` checks what it finds.
+
+#[total]
+fn code(v: Option<u8>) -> usize {
+    match v {
+        Some(v) => v as usize,
+        None => 256,
+    }
+}
+
+#[total]
+fn flag(v: Option<bool>) -> usize {
+    match v {
+        Some(v) => if v { 1 } else { 0 },
+        None => 2,
+    }
+}
+
+#[total]
+fn mix(h: usize, v: usize) -> usize {
+    (h % 1000003) * 263 + v % 65536
+}
+
+#[total]
+fn hash(s: &State) -> usize {
+    let mut h = mix(mix(mix(mix(s.pc as usize, code(s.a)), code(s.x)), code(s.y)), code(s.s));
+    h = mix(mix(mix(mix(mix(h, flag(s.carry)), flag(s.zero)), flag(s.decimal)), flag(s.overflow)), flag(s.negative));
+    for j in 0..128 {
+        h = mix(h, match s.ram[j] {
+            Cell::Kept => 256,
+            Cell::Byte(v) => v as usize,
+            Cell::Lost => 257,
+        });
+    }
+    h
+}
+
+/// Where `t` is in the set, as an index plus one, or else a free slot of the table, plus one.
+#[total]
+fn find_state(seen: &[State], table: &[usize], t: &State) -> (usize, usize) {
+    let cap = table.len();
+    if cap == 0 {
+        return (0, 0);
+    }
+    let h = hash(t) % cap;
+    for probe in 0..cap {
+        let slot = (h + probe) % cap;
+        let e = table[slot];
+        if e == 0 {
+            return (0, slot + 1);
+        }
+        if e - 1 < seen.len() && under(t, &seen[e - 1]) {
+            return (e, 0);
+        }
+    }
+    (0, 0)
+}
+
+/// The index in the set of a state that `t` is under; `t` is added if there is none.
+#[total]
+fn place(seen: &mut Vec<State>, table: &mut Vec<usize>, t: State) -> usize {
+    let (at, slot) = find_state(seen, table, &t);
+    if at > 0 {
+        return at - 1;
+    }
+    if slot > 0 && slot - 1 < table.len() && seen.len() < 1000000 {
+        seen.push(t);
+        table[slot - 1] = seen.len();
+        return seen.len() - 1;
+    }
+    0
+}
+
+/// While the picture is drawn, Y counts lines at two places, and what it holds there is
+/// forgotten so that the set stays small. This only makes a state say less.
+#[total]
+fn blur(t: State, draw: bool) -> State {
+    if draw && (t.pc == 0xF035 || t.pc == 0xF03F) { State { y: None, ..t } } else { t }
+}
+
+/// Follows every step from `start` and `other` until no state is new, or `limit` states are done.
+#[total]
+pub fn search(
+    rom: &[u8],
+    start: State,
+    other: State,
+    top: u16,
+    limit: usize,
+    draw: bool,
+    seen: &mut Vec<State>,
+    first: &mut Vec<usize>,
+    second: &mut Vec<usize>,
+)
+    requires { limit ≤ 1000000 }
+{
+    let mut table: Vec<usize> = vec![0; limit * 2 + 1];
+    let _ = place(seen, &mut table, start);
+    let _ = place(seen, &mut table, other);
+    let mut k = 0;
+    for round in 0..limit {
+        if k < seen.len() {
+            let s = seen[k];
+            let mut a = 0;
+            let mut b = 0;
+            if s.pc != top {
+                match a_step(rom, s) {
+                    Next::Stuck => {}
+                    Next::One(t) => a = place(seen, &mut table, blur(t, draw)),
+                    Next::Two(t, u) => {
+                        a = place(seen, &mut table, blur(t, draw));
+                        b = place(seen, &mut table, blur(u, draw));
+                    }
+                }
+            }
+            first.push(a);
+            second.push(b);
+            k += 1;
+        }
+    }
+}
+
+// ---- The cartridge
+
+/// Where a picture starts: the top of the game's main loop.
+pub const TOP: u16 = 0xF016;
+
+#[total]
+fn blank(pc: u16) -> State
+    ensures { result ≡ specs.blank pc }
+{
+    State {
+        pc,
+        a: None,
+        x: None,
+        y: None,
+        s: None,
+        carry: None,
+        zero: None,
+        decimal: None,
+        overflow: None,
+        negative: None,
+        ram: [Cell::Kept; 128],
+    }
+}
+
+#[total]
+fn vector(rom: &[u8]) -> u16
+    requires { length rom.now ≡ 2048 }
+    ensures { result ≡ specs.vector rom.now }
+{
+    rom[0x7FC] as u16 + rom[0x7FD] as u16 * 256
+}
+
+/// Whether power-on leads to the first picture as `Boots` says, for these 2048 bytes.
+#[total]
+pub fn boots(rom: &[u8]) -> bool
+    ensures { result ≡ true → specs.Boots rom.now }
+{
+    if rom.len() != 2048 {
+        return false;
+    }
+    let pc = vector(rom);
+    if pc == TOP {
+        return false;
+    }
+    let start = blank(pc);
+    let mut seen: Vec<State> = Vec::new();
+    let mut first: Vec<usize> = Vec::new();
+    let mut second: Vec<usize> = Vec::new();
+    search(rom, start, start, TOP, 4000, false, &mut seen, &mut first, &mut second);
+    starts(rom, &seen, &first, &second, &start, &start, TOP, TOP, Goal::Boot)
+}
+
+/// Where the game's code starts, once the picture is drawn.
+pub const DRAWN: u16 = 0xF226;
+
+#[total]
+fn top_state(pc: u16, v: u8) -> State
+    ensures { result ≡ specs.top_state pc v }
+{
+    let mut ram = [Cell::Kept; 128];
+    ram[0x0F] = Cell::Byte(v);
+    State {
+        pc,
+        a: None,
+        x: None,
+        y: None,
+        s: Some(0xFF),
+        carry: None,
+        zero: None,
+        decimal: Some(false),
+        overflow: None,
+        negative: None,
+        ram,
+    }
+}
+
+/// Whether drawing the picture changes none of the game's bytes, as `Draws` says.
+#[total]
+pub fn draws(rom: &[u8]) -> bool
+    ensures { result ≡ true → specs.Draws rom.now }
+{
+    let zero = top_state(TOP, 0);
+    let one = top_state(TOP, 1);
+    let mut seen: Vec<State> = Vec::new();
+    let mut first: Vec<usize> = Vec::new();
+    let mut second: Vec<usize> = Vec::new();
+    search(rom, zero, one, DRAWN, 60000, true, &mut seen, &mut first, &mut second);
+    starts(rom, &seen, &first, &second, &zero, &one, DRAWN, TOP, Goal::Draw)
+}

@@ -1,0 +1,268 @@
+-- One block of the game's code, for any machine: if the checker found a closed set for every
+-- value that the block can start from, then a machine at the block's entry comes to its exit
+-- with the bytes written that specs/Blocks.antt names, and is at no picture's top on the way.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, length, ltb, not, refl, true, ℕ, ⊤, ◌∷◌,
+    ◌%◌, ◌&&◌, ◌||◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use
+    get_elem?, get_or, get_or-replicate, get_or-set-ne, get_or-set_same, length-replicate, length-set, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.cpu.types use Cpu
+from Rattle.dragster.types use lift-Cell as Cell, Kept, Byte, Lost, lift-State as State, Block
+from Rattle.dragster.specs.Atari use Atari
+from Rattle.dragster.specs.Bound use Between, Reached, Wired, machine, ran
+from Rattle.dragster.specs.Abstract use Agrees, Closed, Fits, Good, Holds, Keeps, Near, Under, cared
+from Rattle.dragster.specs.Blocks use
+    Case, Hop, Swept, bounds, cells, entry, exit, in_a, in_c, in_n, in_x, in_y, lay, lays, out_c, out_x, out_y, plain,
+    rams, start, valid, want
+from Rattle.dragster.crate.proofs.Bound use Fine, join
+from Rattle.dragster.crate.proofs.Sound use Meets
+from Rattle.dragster.crate.proofs.Walk use near-meets, under-meets, walk
+
+-- ---- Runs that lead somewhere
+
+-- After n instructions the machine is between pictures, or it has been in a state that
+-- `Then` holds of.
+unfoldable pub Leads : List ℕ → (ℕ → ℕ) → Cpu → Atari → (Cpu → Atari → Type 0) → Type 0
+Leads rom world c b Then = (n : ℕ) → Between rom world c b n ⊎ Reached rom world c b n Then
+
+pub leads-map : {rom : List ℕ} {world : ℕ → ℕ} {c : Cpu} {b : Atari} {P Q : Cpu → Atari → Type 0}
+  → Leads rom world c b P → ((c' : Cpu) (b' : Atari) → P c' b' → Q c' b') → Leads rom world c b Q
+unfolding Leads
+leads-map {rom} {world} {c} {b} first weaker n =
+  elim (first n) [
+    inl between ↦ inl between
+  | inr r ↦ inr (r.0, r.1, r.2, r.3, r.4, weaker (ran rom world r.0 c b).0 (ran rom world r.0 c b).1 r.5)
+  ]
+
+pub leads-then : {rom : List ℕ} {world : ℕ → ℕ} {c : Cpu} {b : Atari} {P Q : Cpu → Atari → Type 0}
+  → Leads rom world c b P → ((c' : Cpu) (b' : Atari) → P c' b' → Leads rom world c' b' Q) → Leads rom world c b Q
+unfolding Leads
+leads-then {rom} {world} {c} {b} {Q = Q} first next n =
+  elim (first n) [
+    inl between ↦ inl between
+  | inr reached ↦
+      let j = reached.0 in
+      let mid = ran rom world j c b in
+      let joined = join Atari (machine rom world) j (n - j) n c b (omega only reached.2) (reached.3, reached.4) in
+      elim (next mid.0 mid.1 reached.5 (n - j)) [
+        inl between ↦
+          inl ( (joined.2 (between.0, between.1)).0, (joined.2 (between.0, between.1)).1
+              , λ top. between.2 (sym (ap (λ r. r.pc) joined.0) ∙ top) )
+      | inr again ↦
+          let k = again.0 in
+          let total = join Atari (machine rom world) j k (j + k) c b refl (reached.3, reached.4) in
+          inr ( j + k, omega only again.1, omega only (again.2, reached.2)
+              , (total.2 (again.3, again.4)).0, (total.2 (again.3, again.4)).1
+              , subst (λ r. Q r (ran rom world (j + k) c b).1) (sym total.0)
+                  (subst (λ m. Q (ran rom world k mid.0 mid.1).0 m) (sym total.1) again.5) )
+      ]
+  ]
+
+-- A run that may already be where it has to be.
+pub leads-or : {rom : List ℕ} {world : ℕ → ℕ} {c : Cpu} {b : Atari} {A B Q : Cpu → Atari → Type 0}
+  → Leads rom world c b (λ c' b'. A c' b' ⊎ B c' b') → ((c' : Cpu) (b' : Atari) → A c' b' → Q c' b')
+  → ((c' : Cpu) (b' : Atari) → B c' b' → Leads rom world c' b' Q) → Leads rom world c b Q
+unfolding Leads
+leads-or {rom} {world} {c} {b} {Q = Q} first done next n =
+  elim (first n) [
+    inl between ↦ inl between
+  | inr reached ↦
+      let j = reached.0 in
+      let mid = ran rom world j c b in
+      let joined = join Atari (machine rom world) j (n - j) n c b (omega only reached.2) (reached.3, reached.4) in
+      elim reached.5 [
+        inl there ↦ inr (reached.0, reached.1, reached.2, reached.3, reached.4, done mid.0 mid.1 there)
+      | inr on ↦
+          elim (next mid.0 mid.1 on (n - j)) [
+            inl between ↦
+              inl ( (joined.2 (between.0, between.1)).0, (joined.2 (between.0, between.1)).1
+                  , λ top. between.2 (sym (ap (λ r. r.pc) joined.0) ∙ top) )
+          | inr again ↦
+              let k = again.0 in
+              let total = join Atari (machine rom world) j k (j + k) c b refl (reached.3, reached.4) in
+              inr ( j + k, omega only again.1, omega only (again.2, reached.2)
+                  , (total.2 (again.3, again.4)).0, (total.2 (again.3, again.4)).1
+                  , subst (λ r. Q r (ran rom world (j + k) c b).1) (sym total.0)
+                      (subst (λ m. Q (ran rom world k mid.0 mid.1).0 m) (sym total.1) again.5) )
+          ]
+      ]
+  ]
+
+-- From a machine that meets the start of a closed set.
+pub hop-leads : (rom : List ℕ) (world : ℕ → ℕ) (s w : State) → Hop rom s w → (c : Cpu) (b : Atari)
+  → Meets b.ram s c b → Leads rom world c b (λ c' b'. (t : State) × Near t w × Meets b.ram t c' b')
+unfolding Leads
+hop-leads rom world s w hop c b m n =
+  let found = hop.2 in
+  let un = found.3 in
+  let m0 = under-meets b.ram s found.1 c b un m in
+  elim (walk rom world b.ram found.0 w.pc 0xF016 (Good (Block w)) found.4 c b 0 found.1 found.2 m0
+      (λ e. hop.0 (sym un.0 ∙ e)) n) [
+    inl inside ↦
+      inl ( inside.0, inside.1
+          , elim inside.3 [
+              inl none ↦
+                subst (λ i. (ran rom world i c b).0.pc ≢ 0xF016) (sym none) (λ top. hop.1 (sym m.0.0 ∙ top))
+            | inr clear ↦ clear
+            ] )
+  | inr out ↦ inr (out.0, out.1, out.2, out.3, out.4, (out.5.0, out.5.1, out.5.3))
+  ]
+
+-- ---- States with some bytes of RAM known
+
+lay-far : (s : State) (q v : ℕ) → 128 ≤ q → lay s q v ≡ s
+lay-far s q v far = grind_qf only far
+
+lay-at : (s : State) (q v : ℕ) → q < 128 → lay s q v ≡ record s { ram = set s.ram q (Byte v) }
+lay-at s q v at = grind_qf only at
+
+lay-length : (s : State) (q v : ℕ) → length (lay s q v).ram ≡ length s.ram
+lay-length s q v =
+  let cases : (128 ≤ q) ⊎ (q < 128) = omega in
+  elim cases [
+    inl far ↦ ap (λ t. length t.ram) (lay-far s q v far)
+  | inr at ↦ ap (λ t. length t.ram) (lay-at s q v at) ∙ length-set s.ram q (Byte v)
+  ]
+
+-- The byte at j is the one laid, or as it was.
+lay-cell : (s : State) (q v j : ℕ) → length s.ram ≡ 128 → j < 128
+  → ((get_or (lay s q v).ram j Lost ≡ Byte v) × (q ≡ j))
+    ⊎ ((get_or (lay s q v).ram j Lost ≡ get_or s.ram j Lost) × (q ≢ j))
+lay-cell s q v j len lt =
+  let cases : (128 ≤ q) ⊎ ((q < 128) × ((q ≡ j) ⊎ ((q < j) ⊎ (j < q)))) = omega in
+  elim cases [
+    inl far ↦ inr (ap (λ t. get_or t.ram j Lost) (lay-far s q v far), λ e. absurd (omega only (e, far, lt)))
+  | inr at ↦
+      elim at.1 [
+        inl here ↦
+          let cell : get_or (set s.ram q (Byte v)) j Lost ≡ Byte v =
+            grind (get_or-set_same s.ram q (Byte v) Lost (omega only (len, at.0)), here) in
+          inl (ap (λ t. get_or t.ram j Lost) (lay-at s q v at.0) ∙ cell, here)
+      | inr apart ↦
+          inr ( ap (λ t. get_or t.ram j Lost) (lay-at s q v at.0)
+                ∙ get_or-set-ne s.ram q j (Byte v) Lost (λ e. absurd (omega only (e, apart)))
+              , λ e. absurd (omega only (e, apart)) )
+      ]
+  ]
+
+lay-shape : (s : State) (q v : ℕ) → lay s q v ≡ record s { ram = (lay s q v).ram }
+lay-shape s q v =
+  let cases : (128 ≤ q) ⊎ (q < 128) = omega in
+  elim cases [
+    inl far ↦ subst (λ t. t ≡ record s { ram = t.ram }) (sym (lay-far s q v far)) refl
+  | inr at ↦ subst (λ t. t ≡ record s { ram = t.ram }) (sym (lay-at s q v at)) refl
+  ]
+
+-- Laying bytes changes nothing but the RAM.
+lays-shape : (ps : List (ℕ × ℕ)) (s : State) → lays s ps ≡ record s { ram = (lays s ps).ram }
+lays-shape [] s = refl
+lays-shape (p ∷ rest) s =
+  lays-shape rest (lay s p.0 p.1)
+  ∙ ap (λ t. record t { ram = (lays (lay s p.0 p.1) rest).ram }) (lay-shape s p.0 p.1)
+
+lays-length : (ps : List (ℕ × ℕ)) (s : State) → length (lays s ps).ram ≡ length s.ram
+lays-length [] s = refl
+lays-length (p ∷ rest) s = lays-length rest (lay s p.0 p.1) ∙ lay-length s p.0 p.1
+
+-- Each byte of the list is in the RAM.
+abbrev pub Fed : List (ℕ × ℕ) → (ℕ → ℕ) → Type 0
+Fed [] ram = ⊤
+Fed (p ∷ rest) ram = (ram p.0 % 256 ≡ p.1) × Fed rest ram
+
+-- The last value that the list has for j, or else d.
+abbrev pub over : List (ℕ × ℕ) → ℕ → ℕ → ℕ
+over [] j d = d
+over (p ∷ rest) j d = over rest j (cond (eqb p.0 j) p.1 d)
+
+lays-in : (ps : List (ℕ × ℕ)) (s : State) (ram : ℕ → ℕ) → length s.ram ≡ 128 → Fed ps ram
+  → ((j : ℕ) → j < 128 → Agrees (get_or s.ram j Lost) (ram j) (ram j))
+  → (j : ℕ) → j < 128 → Agrees (get_or (lays s ps).ram j Lost) (ram j) (ram j)
+lays-in [] s ram len fed had = had
+lays-in (p ∷ rest) s ram len fed had =
+  lays-in rest (lay s p.0 p.1) ram (lay-length s p.0 p.1 ∙ len) fed.1
+    (λ j lt.
+      elim (lay-cell s p.0 p.1 j len lt) [
+        inl hit ↦
+          subst (λ cell. Agrees cell (ram j) (ram j)) (sym hit.0) (subst (λ i. ram i % 256 ≡ p.1) hit.1 fed.0)
+      | inr miss ↦ subst (λ cell. Agrees cell (ram j) (ram j)) (sym miss.0) (had j lt)
+      ])
+
+lays-out : (ps : List (ℕ × ℕ)) (s : State) (before now d j : ℕ) → length s.ram ≡ 128 → j < 128
+  → (Agrees (get_or s.ram j Lost) before now → now % 256 ≡ d)
+  → Agrees (get_or (lays s ps).ram j Lost) before now → now % 256 ≡ over ps j d
+lays-out [] s before now d j len lt had agrees = had agrees
+lays-out (p ∷ rest) s before now d j len lt had agrees =
+  lays-out rest (lay s p.0 p.1) before now (cond (eqb p.0 j) p.1 d) j (lay-length s p.0 p.1 ∙ len) lt
+    (λ a.
+      elim (lay-cell s p.0 p.1 j len lt) [
+        inl hit ↦
+          let pick : cond (eqb p.0 j) p.1 d ≡ p.1 = grind_qf only hit.1 in
+          subst (λ cell. Agrees cell before now) hit.0 a ∙ sym pick
+      | inr miss ↦
+          let pick : cond (eqb p.0 j) p.1 d ≡ d = grind_qf only miss.1 in
+          had (subst (λ cell. Agrees cell before now) miss.0 a) ∙ sym pick
+      ])
+    agrees
+
+over-fed : (ps : List (ℕ × ℕ)) (ram : ℕ → ℕ) (j d : ℕ) → Fed ps ram → d ≡ ram j % 256 → over ps j d ≡ ram j % 256
+over-fed [] ram j d fed same = same
+over-fed (p ∷ rest) ram j d fed same =
+  over-fed rest ram j (cond (eqb p.0 j) p.1 d) fed.1 (grind_qf only (fed.0, same))
+
+-- ---- One block
+
+-- What is known of a machine when a block has ended.
+abbrev pub Ended : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → (ℕ → ℕ) → Cpu → Atari → Type 0
+Ended k x v0 v1 v2 v3 before c b =
+  (c.pc ≡ exit k) × (c.s ≡ 0xFF) × (c.decimal ≡ eqb k 14) × Wired c
+  × Fits (out_x k x v0) c.x × Fits (out_y k v1 v2) c.y × Fits (out_c k v0 v1) c.carry
+  × ((j : ℕ) → j < 128 → cared j ≡ true → b.ram j % 256 ≡ over (rams k x v0 v1 v2 v3) j (before j % 256))
+
+pub step : (rom : List ℕ) (k x : ℕ) → Swept rom k x → (world : ℕ → ℕ) (c : Cpu) (b : Atari) (v0 v1 v2 v3 : ℕ)
+  → v0 < (bounds k).0 → v1 < (bounds k).1 → v2 < (bounds k).2 → v3 < (bounds k).3 → valid k x v0 v1 v2 v3 ≡ true
+  → c.pc ≡ entry k → c.s ≡ 0xFF → c.decimal ≡ (eqb k 15 || eqb k 16) → Wired c
+  → Fits (in_a k v0) c.a → Fits (in_x k x) c.x → Fits (in_y k v0 v1) c.y → Fits (in_c k v0 v2) c.carry
+  → Fits (in_n k v0) c.negative → Fed (cells k x v0 v1 v2 v3) b.ram
+  → Leads rom world c b (Ended k x v0 v1 v2 v3 b.ram)
+step rom k x swept world c b v0 v1 v2 v3 lt0 lt1 lt2 lt3 ok at stack mode wired fa fx fy fc fn fed =
+  let s = start k x v0 v1 v2 v3 in
+  let w = want k x v0 v1 v2 v3 in
+  let ps = cells k x v0 v1 v2 v3 in
+  let rs = rams k x v0 v1 v2 v3 in
+  let base = plain (entry k) (eqb k 15 || eqb k 16) in
+  let last = plain (exit k) (eqb k 14) in
+  let shape = lays-shape ps base in
+  let blank : (j : ℕ) → j < 128 → get_or (replicate 128 Kept) j Lost ≡ Kept = λ j lt. get_or-replicate Kept Lost 128 lt in
+  let m : Meets b.ram s c b =
+    ( ( at ∙ sym (ap (λ t. t.pc) shape), fa, fx, fy
+      , subst (λ o. Fits o c.s) (sym (ap (λ t. t.s) shape)) stack
+      , fc
+      , subst (λ o. Fits o c.zero) (sym (ap (λ t. t.zero) shape)) tt
+      , subst (λ o. Fits o c.decimal) (sym (ap (λ t. t.decimal) shape)) mode
+      , subst (λ o. Fits o c.overflow) (sym (ap (λ t. t.overflow) shape)) tt
+      , fn, wired.0, wired.1, wired.2, wired.3 )
+    , ( lays-length ps base ∙ length-replicate 128 Kept
+      , lays-in ps base b.ram (length-replicate 128 Kept) fed
+          (λ j lt. subst (λ cell. Agrees cell (b.ram j) (b.ram j)) (sym (blank j lt)) refl) ) ) in
+  leads-map {Q = Ended k x v0 v1 v2 v3 b.ram}
+    (hop-leads rom world s w (swept v0 v1 v2 v3 lt0 lt1 lt2 lt3 ok) c b m)
+    (λ c' b' (got : (t : State) × Near t w × Meets b.ram t c' b').
+      let met = near-meets b.ram got.0 w c' b' got.1 got.2 in
+      let h = met.0 in
+      let inner = lays-shape ps last in
+      let outer = lays-shape rs (lays last ps) in
+      let len : length (lays last ps).ram ≡ 128 = lays-length ps last ∙ length-replicate 128 Kept in
+      ( h.0 ∙ (ap (λ t. t.pc) outer ∙ ap (λ t. t.pc) inner)
+      , subst (λ o. Fits o c'.s) (ap (λ t. t.s) outer ∙ ap (λ t. t.s) inner) h.4
+      , subst (λ o. Fits o c'.decimal) (ap (λ t. t.decimal) outer ∙ ap (λ t. t.decimal) inner) h.7
+      , (h.10, h.11, h.12, h.13)
+      , h.2, h.3, h.5
+      , λ j lt care.
+          lays-out rs (lays last ps) (b.ram j) (b'.ram j) (over ps j (b.ram j % 256)) j len lt
+            (λ a.
+              lays-out ps last (b.ram j) (b'.ram j) (b.ram j % 256) j (length-replicate 128 Kept) lt
+                (λ a0. ap (λ i. i % 256) (subst (λ cell. Agrees cell (b.ram j) (b'.ram j)) (blank j lt) a0)) a)
+            (met.1 j lt care)
+          ∙ ap (λ d. over rs j d) (over-fed ps b.ram j (b.ram j % 256) fed refl) ))

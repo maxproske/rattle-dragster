@@ -1,0 +1,8 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# Building this checks every proof.
+rattle_library(
+    name = "cpu",
+    deps = ["@rattle//library/std"],
+    visibility = ["//visibility:public"],
+)

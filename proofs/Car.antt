@@ -1,0 +1,155 @@
+-- What a frame keeps true of any car, whether it is racing, waiting, disqualified or blown.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, cond, eqb, false, inl, inr, leb, ltb, not, refl, true, ℕ,
+    ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌||◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.dragster.types use frame-Car as Car, frame-Game as Game, frame-Input as Input
+from Rattle.dragster.specs.Rules use ceiling
+from Rattle.dragster.specs.Frame use
+    before, driven, engine, high_sum, pull, pulled, revved, shifted, steered, stopped, stops, top
+from Rattle.dragster.crate.proofs.Pick use either, skipped, taken
+
+abbrev pub Base : Car → Type 0
+Base c = (c.tach ≤ 31) × (c.gear < 256) × (c.speed < 256) × (c.part < 256)
+  × (c.off ≡ 0 → (c.gear % 128 ≤ 4) × (c.shift ≡ cond (leb 128 c.gear) 0 4))
+
+-- `driven`, with the bytes that it takes from the game named.
+abbrev pub drove : ℕ → ℕ → ℕ → ℕ → Input → ℕ → Car → Car
+drove wait game count chance i stick c =
+  cond (stops wait c) (stopped (before wait c))
+    (steered game count chance stick (shifted wait stick (engine count i (before wait c))))
+
+pub top-ceiling : (g t : ℕ) → g ≤ 4 → t ≤ 31 → top g t ≡ ceiling g t
+top-ceiling zero t small low = refl
+top-ceiling (suc zero) t small low = refl
+top-ceiling (suc (suc zero)) t small low = grind
+top-ceiling (suc (suc (suc zero))) t small low = grind
+top-ceiling (suc (suc (suc (suc zero)))) t small low = grind
+top-ceiling (suc (suc (suc (suc (suc g))))) t small low = absurd (omega small)
+
+-- ---- Before the engine: only the clock and the distance change.
+
+pub before-rest : (w : ℕ) (c : Car)
+  → ((before w c).tach ≡ c.tach) × ((before w c).gear ≡ c.gear) × ((before w c).speed ≡ c.speed)
+  × ((before w c).shift ≡ c.shift) × ((before w c).blown ≡ c.blown) × ((before w c).off ≡ c.off)
+  × ((before w c).out ≡ c.out)
+before-rest w c = (grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf)
+
+pub before-part : (w : ℕ) (c : Car) → c.part < 256 → (before w c).part < 256
+before-part w c small = grind_qf
+
+-- A car that is not stopped was on.
+pub goes-on : (off : ℕ) (x y : Bool) → (not (eqb off 0) || x || y) ≡ false → off ≡ 0
+goes-on off x y e = grind_qf
+
+-- ---- The engine and the clutch
+
+pub revved-tidy : (count : ℕ) (i : Input) (c : Car) → c.tach ≤ 31 → (revved count i c).tach ≤ 31
+revved-tidy count i c low = grind_qf
+
+-- What the tachometer's part of the engine leaves alone.
+pub revved-rest : (count : ℕ) (i : Input) (c : Car)
+  → ((revved count i c).speed ≡ c.speed) × ((revved count i c).gear ≡ c.gear) × ((revved count i c).shift ≡ c.shift)
+revved-rest count i c = (grind_qf, grind_qf, grind_qf)
+
+pub pulled-tidy : (y : ℕ) (d : Car) → y ≤ 4 → d.tach ≤ 31 → d.speed < 256
+  → ((pulled y d).tach ≤ 31) × ((pulled y d).speed < 256)
+pulled-tidy y d small low fast =
+  let tops = top-ceiling y d.tach small low in
+  (grind_qf, grind_qf)
+
+pub pull-small : (c : Car) → c.gear % 128 ≤ 4 → c.gear < 256 → pull c ≤ 4
+pull-small c small byte = grind_qf
+
+pub engine-tidy : (count : ℕ) (i : Input) (c : Car) → c.tach ≤ 31 → c.speed < 256 → pull c ≤ 4
+  → ((engine count i c).tach ≤ 31) × ((engine count i c).speed < 256)
+engine-tidy count i c low fast small =
+  let d = revved count i c in
+  let tidy = pulled-tidy (pull c) d small (revved-tidy count i c low) (omega only ((revved-rest count i c).0, fast)) in
+  elim (either (eqb c.blown 0)) [
+    inl whole ↦ subst (λ e. (e.tach ≤ 31) × (e.speed < 256)) (sym (taken (eqb c.blown 0) (pulled (pull c) d) c whole)) tidy
+  | inr blown ↦ subst (λ e. (e.tach ≤ 31) × (e.speed < 256)) (sym (skipped (eqb c.blown 0) (pulled (pull c) d) c blown)) (low, fast)
+  ]
+
+-- A turn's engine and clutch leave the clock, the distance and the switch alone.
+pub turn-rest : (w count stick : ℕ) (i : Input) (c : Car)
+  → ((shifted w stick (engine count i c)).far ≡ c.far) × ((shifted w stick (engine count i c)).part ≡ c.part)
+  × ((shifted w stick (engine count i c)).high ≡ c.high) × ((shifted w stick (engine count i c)).mid ≡ c.mid)
+  × ((shifted w stick (engine count i c)).low ≡ c.low) × ((shifted w stick (engine count i c)).off ≡ c.off)
+turn-rest w count stick i c = (grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf)
+
+pub engine-rest : (count : ℕ) (i : Input) (c : Car)
+  → ((engine count i c).gear ≡ c.gear) × ((engine count i c).shift ≡ c.shift)
+engine-rest count i c = (grind_qf, grind_qf)
+
+pub shifted-tidy : (w stick : ℕ) (e : Car) → e.gear < 256 → e.gear % 128 ≤ 4 → e.shift ≡ cond (leb 128 e.gear) 0 4
+  → ((shifted w stick e).gear < 256) × ((shifted w stick e).gear % 128 ≤ 4)
+  × ((shifted w stick e).shift ≡ cond (leb 128 (shifted w stick e).gear) 0 4)
+  × ((shifted w stick e).tach ≡ e.tach) × ((shifted w stick e).speed ≡ e.speed)
+shifted-tidy w stick e byte small same = (grind_qf, grind_qf, grind_qf, grind_qf, grind_qf)
+
+pub turn-base : (w count stick : ℕ) (i : Input) (c : Car) → Base c → c.off ≡ 0
+  → Base (shifted w stick (engine count i c))
+turn-base w count stick i c base on =
+  let e = engine count i c in
+  let tidy = base.4 on in
+  let engine_tidy = engine-tidy count i c base.0 base.2 (pull-small c tidy.0 base.1) in
+  let same = engine-rest count i c in
+  let clutch = shifted-tidy w stick e (omega only (same.0, base.1)) (omega only (same.0, tidy.0))
+    (grind_qf only (same, tidy.1)) in
+  let rest = turn-rest w count stick i c in
+  ( omega only (clutch.3, engine_tidy.0), clutch.0, omega only (clutch.4, engine_tidy.1), omega only (rest.1, base.3)
+  , λ still. (clutch.1, clutch.2) )
+
+-- A disqualified car stays disqualified.
+pub turn-out : (w count stick : ℕ) (i : Input) (c : Car) → (shifted w stick (engine count i c)).out ≡ 0 → c.out ≡ 0
+turn-out w count stick i c clean = grind_qf
+
+-- ---- Steering changes the lane and nothing else.
+
+pub steered-shape : (game count chance stick : ℕ) (c : Car)
+  → (lane : ℕ) × (scrape : ℕ) × (steered game count chance stick c ≡ record c { lane = lane; scrape = scrape })
+steered-shape game count chance stick c =
+  ((steered game count chance stick c).lane, (steered game count chance stick c).scrape, grind_qf)
+
+-- ---- The whole turn
+
+pub base-drove : (w game count chance : ℕ) (i : Input) (stick : ℕ) (c : Car) → Base c
+  → Base (drove w game count chance i stick c)
+base-drove w game count chance i stick c base =
+  let b = before w c in
+  let rest = before-rest w c in
+  let part = before-part w c base.3 in
+  let turn = shifted w stick (engine count i b) in
+  let go = steered game count chance stick turn in
+  elim (either (stops w c)) [
+    inl halt ↦
+      subst Base (sym (taken (stops w c) (stopped b) go halt))
+        (omega, omega only (rest.1, base.1), omega only (rest.2, base.2), part, λ on. absurd (omega only on))
+  | inr goes ↦
+      let on : c.off ≡ 0 =
+        goes-on c.off (eqb w 0 && leb 256 (high_sum c)) (not (eqb c.speed 0) && ltb 0x60 (before w c).far) goes in
+      let tidy = base.4 on in
+      let base_b : Base b =
+        ( omega only (rest.0, base.0), omega only (rest.1, base.1), omega only (rest.2, base.2), part
+        , λ still. (omega only (rest.1, tidy.0), grind_qf only (rest.1, rest.3, tidy.1)) ) in
+      let shape = steered-shape game count chance stick turn in
+      subst Base (sym (skipped (stops w c) (stopped b) go goes))
+        (subst Base (sym shape.2) (turn-base w count stick i b base_b (rest.5 ∙ on)))
+  ]
+
+pub drove-out : (w game count chance : ℕ) (i : Input) (stick : ℕ) (c : Car)
+  → (drove w game count chance i stick c).out ≡ 0 → c.out ≡ 0
+drove-out w game count chance i stick c clean =
+  let b = before w c in
+  let turn = shifted w stick (engine count i b) in
+  let go = steered game count chance stick turn in
+  let shape = steered-shape game count chance stick turn in
+  elim (either (stops w c)) [
+    inl halt ↦
+      sym (before-rest w c).6 ∙ subst (λ r. r.out ≡ 0) (taken (stops w c) (stopped b) go halt) clean
+  | inr goes ↦
+      sym (before-rest w c).6
+      ∙ turn-out w count stick i b (subst (λ r. r.out ≡ 0) (skipped (stops w c) (stopped b) go goes ∙ shape.2) clean)
+  ]

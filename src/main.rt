@@ -1,0 +1,17 @@
+//! The fastest possible run of Dragster (Atari 2600): the search over the car's rules, and
+//! what it gives for the cartridge. specs/Lib.antt says where to read what is claimed.
+#![targets("x86_64-linux")]
+
+mod check;
+mod frame;
+mod lift;
+mod lowest;
+mod met;
+mod play;
+mod search;
+
+#[unconfined]
+#[partial]
+fn main() {
+    check::run(check::dump());
+}

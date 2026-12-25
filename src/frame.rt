@@ -1,0 +1,174 @@
+//! The game's bytes, and the parts of FRAME (specs/Frame.antt) that the checker of
+//! src/play.rt computes with. Each function is proved equal to its part of the spec.
+
+ghost { from native.List use get_or };
+
+/// One player's car. specs/Frame.antt says where each byte is in RAM.
+#[derive(Clone, Copy)]
+pub struct Car {
+    pub tach: u8,
+    pub lane: u8,
+    pub high: u8,
+    pub mid: u8,
+    pub low: u8,
+    pub far: u8,
+    pub speed: u8,
+    pub part: u8,
+    pub scrape: u8,
+    pub gear: u8,
+    pub blown: u8,
+    pub off: u8,
+    pub out: u8,
+    pub shift: u8,
+}
+
+#[derive(Clone, Copy)]
+pub struct Game {
+    pub game: u8,
+    pub count: u8,
+    pub chance: u8,
+    pub wait: u8,
+    pub hold: u8,
+    pub idle: u8,
+    pub one: Car,
+    pub two: Car,
+}
+
+/// What one frame reads from outside: both sticks, the console's switches, and the active
+/// player's button.
+#[derive(Clone, Copy)]
+pub struct Input {
+    pub stick: u8,
+    pub switches: u8,
+    pub fire: u8,
+}
+
+#[total]
+pub fn dadd(a: u8, v: u8, carry: u16) -> u16
+    requires { carry ≤ 1 }
+    requires digits { v ≤ 0x34 }
+    ensures { result ≡ specs.dadd a v carry }
+    ensures small { result < 512 }
+{
+    let ones = (a % 16) as u16 + (v % 16) as u16 + carry;
+    let low = if ones >= 10 { (ones + 6) % 16 + 16 } else { ones };
+    let sum = (a / 16) as u16 * 16 + (v / 16) as u16 * 16 + low;
+    if sum >= 160 { sum + 96 } else { sum }
+}
+
+#[total]
+pub fn period(gear: u8) -> u8
+    ensures { result ≡ specs.period gear }
+{
+    if gear <= 1 { 1 } else if gear == 2 { 2 } else if gear == 3 { 4 } else { 8 }
+}
+
+#[total]
+pub fn rate(gear: u8) -> u8
+    ensures { result ≡ specs.rate gear }
+{
+    if gear == 0 { 3 } else { 1 }
+}
+
+#[total]
+fn rolled(n: u8, a: u8, carry: u8) -> u8
+    requires { carry ≤ 1 }
+    ensures { result ≡ specs.rolled n a carry }
+{
+    let mut left = n;
+    let mut byte = a;
+    let mut bit = carry;
+    while left > 0 {
+        let next = ((2 * byte as u16 + bit as u16) % 256) as u8;
+        bit = byte / 128;
+        byte = next;
+        left -= 1;
+    }
+    byte
+}
+
+#[total]
+pub fn top(gear: u8, tach: u8) -> u8
+    ensures { result ≡ specs.top gear tach }
+{
+    let carry: u8 = if tach >= 20 { 1 } else { 0 };
+    if gear == 0 { rolled(0, tach, carry) } else { rolled(gear - 1, tach, carry) }
+}
+
+#[total]
+pub fn drift(chance: u8, stick: u8) -> u16
+    ensures { result ≡ specs.drift chance stick }
+    ensures small { result < 1024 }
+{
+    let up: u16 = if stick % 2 == 0 { 255 } else { 0 };
+    let down: u16 = if stick / 2 % 2 == 0 { 1 } else { 0 };
+    let luck: u16 = if chance >= 128 { 2 } else { 0 };
+    up + down + luck + 255
+}
+
+#[total]
+pub fn shuffled(a: u8) -> u8
+    ensures { result ≡ specs.shuffled a }
+{
+    ((2 * a as u16 + ((a / 128 % 2 + a / 16 % 2) % 2) as u16) % 256) as u8
+}
+
+/// What power-on leaves at the first picture.
+#[total]
+pub fn power_on() -> Game
+    ensures { result ≡ specs.power_on }
+{
+    let car = Car {
+        tach: 0, lane: 4, high: 0xAA, mid: 0xAA, low: 0, far: 0, speed: 0, part: 0,
+        scrape: 0, gear: 1, blown: 0, off: 1, out: 0, shift: 4,
+    };
+    Game { game: 0, count: 0, chance: 2, wait: 0, hold: 0x1E, idle: 0, one: car, two: Car { gear: 0x0A, off: 0x1E, ..car } }
+}
+
+/// Byte k of the RAM, which is at address $80 + k.
+#[total]
+fn at(ram: &[u8], k: usize) -> u8
+    ensures { result ≡ get_or ram.now k 0 }
+{
+    if k < ram.len() { ram[k] } else { 0 }
+}
+
+#[total]
+fn car(ram: &[u8], x: usize) -> Car
+    requires { x < 2 }
+    ensures { result ≡ specs.car (λ k. get_or ram.now k 0) x }
+{
+    Car {
+        tach: at(ram, 0x28 + x),
+        lane: at(ram, 0x2B + x),
+        high: at(ram, 0x33 + x),
+        mid: at(ram, 0x35 + x),
+        low: at(ram, 0x37 + x),
+        far: at(ram, 0x3A + x),
+        speed: at(ram, 0x40 + x),
+        part: at(ram, 0x42 + x),
+        scrape: at(ram, 0x4A + x),
+        gear: at(ram, 0x4C + x),
+        blown: at(ram, 0x4E + x),
+        off: at(ram, 0x52 + x),
+        out: at(ram, 0x54 + x),
+        shift: at(ram, 0x56 + x),
+    }
+}
+
+/// The game's bytes, read out of the 128 bytes of RAM.
+#[total]
+pub fn view(ram: &[u8]) -> Game
+    ensures { result ≡ specs.view (λ k. get_or ram.now k 0) }
+{
+    Game {
+        game: at(ram, 0x00),
+        count: at(ram, 0x01),
+        chance: at(ram, 0x02),
+        wait: at(ram, 0x0D),
+        hold: at(ram, 0x30),
+        idle: at(ram, 0x39),
+        one: car(ram, 0),
+        two: car(ram, 1),
+    }
+}

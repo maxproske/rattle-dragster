@@ -1,0 +1,5 @@
+module(name = "dragster")
+
+# Rattle's source and compiler, beside this folder (see README.md).
+bazel_dep(name = "rattle")
+local_path_override(module_name = "rattle", path = "../rattle/rattle")

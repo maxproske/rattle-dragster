@@ -1,0 +1,9 @@
+-- What one instruction of the 6507 does. Read Ops (arithmetic and flags), then Decode
+-- (the opcode table), then Step (bus accesses, cycles and the whole instruction).
+pub mod Ops
+pub mod Decode
+pub mod Step
+
+pub from Ops use *
+pub from Decode use *
+pub from Step use *

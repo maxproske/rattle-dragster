@@ -1,0 +1,70 @@
+-- A car's frame is one turn of the rules: FRAME's engine and clutch against `step`.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, None, Option, Some, cond, eqb, false, inl, inr, leb, ltb, not, refl, true, ℕ,
+    ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌||◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.dragster.types use frame-Car as Car, frame-Game as Game, frame-Input as Input, search-State as State
+from Rattle.dragster.specs.Rules use ceiling, drive, gear as next_gear, revs, speed as next_speed, step, tach as next_tach
+from Rattle.dragster.specs.Frame use beat, engine, gas, pull, pulled, revved, rolled, shifted, top
+from Rattle.dragster.crate.proofs.Car use pull-small, revved-rest, top-ceiling
+
+-- The car as the rules see it, on phase p of the frame counter.
+abbrev pub rules : ℕ → Car → State
+rules p c = record { frame = p; gear = c.gear % 128; clutch = leb 128 c.gear; speed = c.speed; tach = c.tach }
+
+-- A car that the rules describe.
+abbrev pub Fit : Car → Type 0
+Fit c = (c.tach ≤ 31) × (c.gear % 128 ≤ 4) × (c.gear < 256) × (c.speed < 256)
+  × (c.shift ≡ cond (leb 128 c.gear) 0 4) × (c.blown ≡ 0)
+
+pub revs-blown : (p count : ℕ) (i : Input) (c : Car) → Fit c → (p + 1) % 8 ≡ count / 2 % 8
+  → 32 ≤ revs (rules p c) (gas count i c) → 0 < (revved count i c).out
+revs-blown p count i c fit beat over = grind_qf
+
+pub revs-same : (p count : ℕ) (i : Input) (c : Car) → Fit c → (p + 1) % 8 ≡ count / 2 % 8
+  → revs (rules p c) (gas count i c) < 32
+  → ((revved count i c).tach ≡ revs (rules p c) (gas count i c)) × ((revved count i c).out ≡ c.out)
+revs-same p count i c fit beat under = grind_qf
+
+-- The stick's left is held: the clutch is in.
+abbrev pub held : ℕ → Bool
+held stick = eqb (stick / 4 % 2) 0
+
+pub turn-blown : (p count wait stick : ℕ) (i : Input) (c : Car) → Fit c → (p + 1) % 8 ≡ count / 2 % 8
+  → 32 ≤ revs (rules p c) (gas count i c) → 0 < (shifted wait stick (engine count i c)).out
+turn-blown p count wait stick i c fit beat over = grind_qf (revs-blown p count i c fit beat over)
+
+pub pulled-rules : (y : ℕ) (d : Car) → y ≤ 4 → d.tach ≤ 31 → d.speed < 256 → d.blown ≡ 0
+  → ((pulled y d).speed ≡ next_speed y d.speed (ceiling y d.tach))
+  × ((pulled y d).tach ≡ next_tach y d.speed (ceiling y d.tach) d.tach)
+pulled-rules y d small low fast whole =
+  let tops = top-ceiling y d.tach small low in
+  (grind_qf, grind_qf)
+
+pub drive-pull : (p : ℕ) (c : Car) → c.gear < 256 → drive (rules p c) ≡ pull c
+drive-pull p c small = grind_qf
+
+pub turn-fields : (p count wait stick : ℕ) (i : Input) (c : Car) → Fit c → (p + 1) % 8 ≡ count / 2 % 8
+  → revs (rules p c) (gas count i c) < 32
+  → ((shifted wait stick (engine count i c)).gear % 128 ≡ next_gear (rules p c) (held stick))
+  × (leb 128 (shifted wait stick (engine count i c)).gear ≡ held stick)
+  × ((shifted wait stick (engine count i c)).speed
+      ≡ next_speed (drive (rules p c)) c.speed (ceiling (drive (rules p c)) (revs (rules p c) (gas count i c))))
+  × ((shifted wait stick (engine count i c)).tach
+      ≡ next_tach (drive (rules p c)) c.speed (ceiling (drive (rules p c)) (revs (rules p c) (gas count i c)))
+          (revs (rules p c) (gas count i c)))
+turn-fields p count wait stick i c fit beat under =
+  let d = revved count i c in
+  let same = revs-same p count i c fit beat under in
+  let rest = revved-rest count i c in
+  let whole : d.blown ≡ 0 = grind_qf in
+  let by_rules = pulled-rules (pull c) d (pull-small c fit.1 fit.2) (omega only (same.0, under)) (omega only (rest.0, fit.3)) whole in
+  let driven : drive (rules p c) ≡ pull c = drive-pull p c fit.2 in
+  let runs : engine count i c ≡ pulled (pull c) d = grind_qf only (fit.5) in
+  let speed_kept : (shifted wait stick (engine count i c)).speed ≡ (engine count i c).speed = grind_qf only (rest) in
+  let tach_kept : (shifted wait stick (engine count i c)).tach ≡ (engine count i c).tach = grind_qf only (rest) in
+  ( grind_qf only (fit, rest, runs)
+  , grind_qf only (fit, rest, runs)
+  , grind_qf only (speed_kept, runs, by_rules.0, driven, same.0, rest.0)
+  , grind_qf only (tach_kept, runs, by_rules.1, driven, same.0, rest.0) )

@@ -1,0 +1,118 @@
+-- Drawing the picture changes none of the game's bytes, for a cartridge whose run from the
+-- top of a picture stays in a closed set of states. And: the picture and the game's code
+-- after it make up one pass of the main loop.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, cond, eqb, false, inl, inr, length, not, refl, true, ℕ, ⊤,
+    ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use
+    get_elem?, get_or, get_or-replicate, get_or-set-ne, get_or-set_same, length-replicate, length-set, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.cpu.types use Cpu
+from Rattle.dragster.types use
+    lift-Cell as Cell, Kept, Byte, Lost, lift-State as State, Boot, Draw, frame-Game as Game, frame-Input as Input
+from Rattle.dragster.specs.Atari use Atari
+from Rattle.dragster.specs.Bound use
+    At, Between, Boots, DRAWN, Drawn, Draws, Frames, Lift, Plays, Reached, TOP, Tidy, machine, ran
+from Rattle.dragster.specs.Frame use frame, view
+from Rattle.dragster.specs.Abstract use
+    Agrees, Closed, DrawGood, Fits, Good, Holds, Keeps, Under, top_state, viewed
+from Rattle.dragster.crate.proofs.Bound use Fine, join
+from Rattle.dragster.crate.proofs.Boots use view-same
+from Rattle.dragster.crate.proofs.Sound use Meets
+from Rattle.dragster.crate.proofs.Walk use under-meets, walk
+
+-- ---- The picture
+
+top-meets : (pc : ℕ) (c : Cpu) (b : Atari) (v : ℕ) → c.pc ≡ pc → c.s ≡ 0xFF → c.decimal ≡ false → c.a < 256
+  → c.x < 256 → c.y < 256 → b.ram 15 % 256 ≡ v → Meets b.ram (top_state pc v) c b
+top-meets pc c b v at stack binary a x y lives =
+  let cells = replicate 128 Kept in
+  ( (at, tt, tt, tt, stack, tt, tt, binary, tt, tt, a, x, y, omega only stack)
+  , ( length-set cells 15 (Byte v) ∙ length-replicate 128 Kept
+    , λ j lt.
+        let cases : (j ≡ 15) ⊎ ((j < 15) ⊎ (15 < j)) = omega in
+        elim cases [
+          inl here ↦
+            let cell : get_or (set cells 15 (Byte v)) j Lost ≡ Byte v =
+              grind (get_or-set_same cells 15 (Byte v) Lost (omega only (length-replicate 128 Kept)), here) in
+            subst (λ k. Agrees k (b.ram j) (b.ram j)) (sym cell) (subst (λ i. b.ram i % 256 ≡ v) (sym here) lives)
+        | inr apart ↦
+            let cell : get_or (set cells 15 (Byte v)) j Lost ≡ Kept =
+              get_or-set-ne cells 15 j (Byte v) Lost (λ e. absurd (omega only (e, apart)))
+              ∙ get_or-replicate Kept Lost 128 lt in
+            subst (λ k. Agrees k (b.ram j) (b.ram j)) (sym cell) refl
+        ] ) )
+
+draw-exit : (before : ℕ → ℕ) (t : State) (c : Cpu) (b : Atari) → DrawGood t → t.pc ≡ DRAWN → Meets before t c b
+  → Drawn c b × (view b.ram ≡ view before)
+draw-exit before t c b good at m =
+  let h = m.0 in
+  let keeps = m.1 in
+  ( (h.0 ∙ at, subst (λ o. Fits o c.s) good.0 h.4, subst (λ o. Fits o c.decimal) good.1 h.7, h.10, h.11, h.12)
+  , view-same b.ram before
+      (λ j lt read.
+        ap (λ x. x % 256) (subst (λ cell. Agrees cell (before j) (b.ram j)) (good.2 j lt read) (keeps.1 j lt))) )
+
+drawn : (rom : List ℕ) (seen : List State) (world : ℕ → ℕ) (c : Cpu) (b : Atari) (v : ℕ) (s : State) (k : ℕ)
+  → get_elem? seen k ≡ Some s → Under (top_state TOP v) s → Closed rom seen DRAWN TOP (Good Draw) → At c b
+  → b.ram 15 % 256 ≡ v → (n : ℕ)
+  → (suc n ≡ 0) ⊎ (Between rom world c b (suc n)
+    ⊎ Reached rom world c b (suc n) (λ c' b'. Drawn c' b' × (view b'.ram ≡ view b.ram)))
+drawn rom seen world c b v s k member un closed at lives n =
+  let m = under-meets b.ram (top_state TOP v) s c b un
+    (top-meets TOP c b v at.0 at.1 at.2 at.3 at.4 at.5 lives) in
+  elim (walk rom world b.ram seen DRAWN TOP (Good Draw) closed c b k s member m
+      (λ e. absurd (omega only (sym un.0 ∙ e))) (suc n)) [
+    inl inside ↦
+      inr (inl (inside.0, inside.1, elim inside.3 [ inl none ↦ absurd (omega only none) | inr clear ↦ clear ]))
+  | inr out ↦
+      inr (inr ( out.0, out.1, out.2, out.3, out.4
+               , draw-exit b.ram out.5.0 (ran rom world out.0 c b).0 (ran rom world out.0 c b).1 out.5.1 out.5.2 out.5.3 ))
+  ]
+
+pub draws-from : (rom : List ℕ) (seen : List State) (s0 s1 : State) (k : ℕ) → get_elem? seen 0 ≡ Some s0
+  → Under (top_state TOP 0) s0 → get_elem? seen k ≡ Some s1 → Under (top_state TOP 1) s1
+  → Closed rom seen DRAWN TOP (Good Draw) → Draws rom
+draws-from rom seen s0 s1 k m0 u0 m1 u1 closed world c b at zero = inl refl
+draws-from rom seen s0 s1 k m0 u0 m1 u1 closed world c b at (suc n) =
+  let lives : (b.ram 15 % 256 ≡ 0) ⊎ (b.ram 15 % 256 ≡ 1) = omega only at.6 in
+  elim lives [
+    inl none ↦ drawn rom seen world c b 0 s0 0 m0 u0 closed at none n
+  | inr one ↦ drawn rom seen world c b 1 s1 k m1 u1 closed at one n
+  ]
+
+-- ---- The picture and then the game's code: one pass of the main loop
+
+pub frames-from : (rom : List ℕ) → Draws rom → Plays rom → Frames rom
+frames-from rom draws plays world c b at tidy n =
+  elim (draws world c b at n) [
+    inl none ↦ inl none
+  | inr (inl between) ↦ inr (inl between)
+  | inr (inr reached) ↦
+      let j = reached.0 in
+      let mid = ran rom world j c b in
+      let shown = reached.5 in
+      let joined = join Atari (machine rom world) j (n - j) n c b (omega only reached.2) (reached.3, reached.4) in
+      elim (plays world mid.0 mid.1 shown.0 (subst Tidy (sym shown.1) tidy) (n - j)) [
+        inl between ↦
+          inr (inl ( (joined.2 (between.0, between.1)).0, (joined.2 (between.0, between.1)).1
+                   , λ top. between.2 (sym (ap (λ r. r.pc) joined.0) ∙ top) ))
+      | inr again ↦
+          let k = again.0 in
+          let total = join Atari (machine rom world) j k (j + k) c b refl (reached.3, reached.4) in
+          let next = again.5 in
+          let input = next.1 in
+          inr (inr ( j + k, omega only again.1, omega only (again.2, reached.2)
+                   , (total.2 (again.3, again.4)).0, (total.2 (again.3, again.4)).1
+                   , subst (λ r. At r (ran rom world (j + k) c b).1
+                         × ((i : Input) × (view (ran rom world (j + k) c b).1.ram ≡ frame (view b.ram) i)))
+                       (sym total.0)
+                       (subst (λ m. At (ran rom world k mid.0 mid.1).0 m × ((i : Input) × (view m.ram ≡ frame (view b.ram) i)))
+                         (sym total.1)
+                         (next.0, (input.0, input.1 ∙ ap (λ g. frame g input.0) shown.1))) ))
+      ]
+  ]
+
+pub lift-from : (rom : List ℕ) → Boots rom → Draws rom → Plays rom → Lift rom
+lift-from rom boots draws plays = (boots, frames-from rom draws plays)

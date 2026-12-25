@@ -1,0 +1,733 @@
+//! The game's code after the picture, cut into 40 blocks (specs/Blocks.antt). For each block,
+//! each player and every value of the few bytes and registers that the block starts from, the
+//! checker runs the block on states that are only partly known, and compares where it ends
+//! with what the table says. proofs/Plays.antt joins the blocks into `Plays`.
+use crate::frame::{dadd, drift, period, rate, shuffled, top};
+use crate::lift::{search, starts, Cell, Goal, State, TOP};
+
+ghost { from native.List use get_elem?, get_or, replicate, set };
+
+#[total]
+fn lay(s: State, j: u8, v: u8) -> State
+    ensures { result ≡ specs.lay s j v }
+{
+    if j < 128 {
+        let mut t = s;
+        t.ram[j as usize] = Cell::Byte(v);
+        t
+    } else {
+        s
+    }
+}
+
+#[total]
+fn plain(pc: u16, d: bool) -> State
+    ensures { result ≡ specs.plain pc d }
+{
+    State {
+        pc,
+        a: None,
+        x: None,
+        y: None,
+        s: Some(0xFF),
+        carry: None,
+        zero: None,
+        decimal: Some(d),
+        overflow: None,
+        negative: None,
+        ram: [Cell::Kept; 128],
+    }
+}
+
+#[total]
+fn entry(k: usize) -> u16
+    ensures { result ≡ specs.entry k }
+{
+    let at: [u16; 40] = [
+        0xF226, 0xF2CB, 0xF2CB, 0xF2E6, 0xF2E6, 0xF2E6, 0xF2E6, 0xF2E9, 0xF31E, 0xF31E, 0xF330, 0xF330, 0xF330, 0xF344,
+        0xF344, 0xF350, 0xF350, 0xF367, 0xF367, 0xF370, 0xF370, 0xF3A0, 0xF3A0, 0xF3A0, 0xF3B3, 0xF3B3, 0xF3BF, 0xF3BF,
+        0xF3D1, 0xF401, 0xF401, 0xF431, 0xF43B, 0xF43B, 0xF466, 0xF466, 0xF46F, 0xF46F, 0xF479, 0xF4A4,
+    ];
+    if k < 40 { at[k] } else { 0 }
+}
+
+#[total]
+fn exit(k: usize) -> u16
+    ensures { result ≡ specs.exit k }
+{
+    let at: [u16; 40] = [
+        0xF2CB, 0xF2E9, 0xF2E6, 0xF2E9, 0xF31E, 0xF31E, 0xF31E, 0xF016, 0xF330, 0xF330, 0xF4A4, 0xF4A4, 0xF344, 0xF367,
+        0xF350, 0xF4A4, 0xF367, 0xF3A0, 0xF370, 0xF4A4, 0xF3A0, 0xF43B, 0xF3B3, 0xF401, 0xF3BF, 0xF3D1, 0xF401, 0xF401,
+        0xF401, 0xF43B, 0xF431, 0xF43B, 0xF466, 0xF466, 0xF46F, 0xF4A4, 0xF479, 0xF4A4, 0xF4A4, 0xF016,
+    ];
+    if k < 40 { at[k] } else { 0 }
+}
+
+#[total]
+fn bounds(k: usize) -> (u16, u16, u16, u16)
+    ensures { result ≡ specs.bounds k }
+    ensures small { (result.0 ≤ 256) × (result.1 ≤ 256) × (result.2 ≤ 256) × (result.3 ≤ 256) }
+{
+    if k == 0 {
+        (256, 256, 1, 1)
+    } else if k <= 2 {
+        (256, 32, 32, 1)
+    } else if k <= 6 {
+        (256, 256, 2, 1)
+    } else if k == 7 {
+        (256, 1, 1, 1)
+    } else if k <= 9 {
+        (160, 1, 1, 1)
+    } else if k <= 12 {
+        (256, 256, 1, 1)
+    } else if k <= 14 {
+        (160, 256, 1, 1)
+    } else if k <= 16 {
+        (256, 256, 2, 1)
+    } else if k <= 18 {
+        (256, 256, 1, 1)
+    } else if k <= 20 {
+        (2, 256, 1, 1)
+    } else if k <= 23 {
+        (256, 256, 133, 1)
+    } else if k <= 25 {
+        (2, 5, 256, 256)
+    } else if k <= 28 {
+        (32, 5, 1, 1)
+    } else if k <= 30 {
+        (5, 32, 256, 1)
+    } else if k == 31 {
+        (256, 32, 1, 1)
+    } else if k <= 33 {
+        (16, 5, 133, 160)
+    } else if k <= 35 {
+        (2, 256, 1, 1)
+    } else if k <= 37 {
+        (256, 256, 1, 1)
+    } else if k == 38 {
+        (16, 256, 256, 1)
+    } else {
+        (256, 1, 1, 1)
+    }
+}
+
+#[total]
+fn given(k: usize, x: u8, v0: u8, v1: u8, v2: u8, v3: u8, s: State) -> State
+    requires { x ≤ 1 }
+    ensures { result ≡ specs.lays s (specs.cells k x v0 v1 v2 v3) }
+{
+    if k == 0 {
+        lay(lay(s, 0x01, v0), 0x39, v1)
+    } else if k <= 2 {
+        lay(lay(s, 0x28, v1), 0x29, v2)
+    } else if k <= 6 {
+        lay(lay(s, 0x30, v1), 0x00, v2)
+    } else if k == 7 {
+        lay(s, 0x02, v0)
+    } else if k <= 9 {
+        lay(lay(s, 0x0D, v0), 0x0F, x)
+    } else if k <= 12 {
+        lay(lay(s, 0x39, v0), 0x52 + x, v1)
+    } else if k <= 14 {
+        lay(lay(s, 0x0D, v0), 0x37 + x, v1)
+    } else if k <= 16 {
+        lay(lay(s, 0x35 + x, v0), 0x33 + x, v1)
+    } else if k <= 18 {
+        lay(lay(s, 0x40 + x, v0), 0x42 + x, v1)
+    } else if k <= 20 {
+        lay(s, 0x3A + x, v1)
+    } else if k <= 23 {
+        lay(lay(lay(s, 0x4E + x, v0), 0x01, v1), 0x4C + x, v2)
+    } else if k <= 25 {
+        lay(lay(s, 0x4A + x, v2), 0x01, v3)
+    } else if k <= 28 {
+        lay(s, 0x28 + x, v0)
+    } else if k <= 30 {
+        lay(lay(s, 0x28 + x, v1), 0x40 + x, v2)
+    } else if k == 31 {
+        lay(lay(s, 0x4E + x, v0), 0x28 + x, v1)
+    } else if k <= 33 {
+        lay(lay(lay(lay(s, 0x2D + x, v0), 0x56 + x, v1), 0x4C + x, v2), 0x0D, v3)
+    } else if k <= 35 {
+        lay(lay(s, 0x00, v0), 0x4E + x, v1)
+    } else if k <= 37 {
+        lay(lay(s, 0x40 + x, v0), 0x01, v1)
+    } else if k == 38 {
+        lay(lay(lay(s, 0x2D + x, v0), 0x2B + x, v1), 0x02, v2)
+    } else if k == 39 {
+        lay(s, 0x02, v0)
+    } else {
+        s
+    }
+}
+
+#[total]
+fn in_a(k: usize, v0: u8) -> Option<u8>
+    ensures { result ≡ specs.in_a k v0 }
+{
+    if 1 <= k && k <= 6 { Some(v0) } else { None }
+}
+
+#[total]
+fn in_x(k: usize, x: u8) -> Option<u8>
+    ensures { result ≡ specs.in_x k x }
+{
+    if k == 1 || k == 2 || 10 <= k { Some(x) } else { None }
+}
+
+#[total]
+fn in_y(k: usize, v0: u8, v1: u8) -> Option<u8>
+    ensures { result ≡ specs.in_y k v0 v1 }
+{
+    if 24 <= k && k <= 28 {
+        Some(v1)
+    } else if k == 29 || k == 30 {
+        Some(v0)
+    } else {
+        None
+    }
+}
+
+#[total]
+fn in_c(k: usize, v0: u8, v2: u8) -> Option<bool>
+    ensures { result ≡ specs.in_c k v0 v2 }
+{
+    if k == 15 || k == 16 {
+        Some(v2 == 1)
+    } else if k == 19 || k == 20 {
+        Some(v0 == 1)
+    } else {
+        None
+    }
+}
+
+#[total]
+fn in_n(k: usize, v0: u8) -> Option<bool>
+    ensures { result ≡ specs.in_n k v0 }
+{
+    if k == 24 || k == 25 { Some(v0 == 1) } else { None }
+}
+
+#[total]
+fn low(n: u16) -> u8
+    ensures { result ≡ n % 256 }
+{
+    (n % 256) as u8
+}
+
+#[total]
+fn half(x: u8, a: u8) -> u8
+    ensures { result ≡ specs.half x a }
+{
+    if x == 0 { a / 16 } else { a % 16 }
+}
+
+#[total]
+fn mid_of(v0: u8, v2: u8) -> u16
+    ensures { result ≡ specs.mid_of v0 v2 }
+    ensures small { result < 512 }
+{
+    dadd(v0, 0x03, (v2 % 2) as u16)
+}
+
+#[total]
+fn high_of(v0: u8, v1: u8, v2: u8) -> u16
+    ensures { result ≡ specs.high_of v0 v1 v2 }
+    ensures small { result < 512 }
+{
+    dadd(v1, 0, mid_of(v0, v2) / 256)
+}
+
+#[total]
+fn gear_of(v: u8) -> u8
+    ensures { result ≡ specs.gear_of v }
+{
+    if v >= 128 { 0 } else { v }
+}
+
+#[total]
+fn gas_of(v0: u8, v2: u8, v3: u8) -> bool
+    ensures { result ≡ specs.gas_of v0 v2 v3 }
+{
+    v0 == 0 && (v2 == 0 || v3 / 2 % 2 == 1)
+}
+
+#[total]
+fn drags(v0: u8, v1: u8, v2: u8) -> bool
+    ensures { result ≡ specs.drags v0 v1 v2 }
+{
+    v0 != 0 && (v2 < top(v0, v1) && top(v0, v1) - v2 >= 16)
+}
+
+#[total]
+fn held(v0: u8) -> u8
+    ensures { result ≡ specs.held v0 }
+{
+    v0 / 4 % 2 * 4
+}
+
+#[total]
+fn tidy(v1: u8, v2: u8) -> bool
+    ensures { result ≡ specs.tidy v1 v2 }
+{
+    v2 % 128 <= 4 && v1 == if v2 >= 128 { 0 } else { 4 }
+}
+
+#[total]
+fn early(v0: u8, v1: u8, v3: u8) -> bool
+    ensures { result ≡ specs.early v0 v1 v3 }
+{
+    held(v0) != v1 && (held(v0) != 0 && v3 != 0)
+}
+
+#[total]
+fn shift_up(v2: u8) -> u8
+    ensures { result ≡ specs.shift_up v2 }
+{
+    if low(v2 as u16 + 1) % 128 >= 4 { 4 } else { low(v2 as u16 + 1) % 128 }
+}
+
+#[total]
+fn lane_of(v0: u8, v1: u8, v2: u8) -> u8
+    ensures { result ≡ specs.lane_of v0 v1 v2 }
+{
+    low(v1 as u16 + drift(v2, v0))
+}
+
+#[total]
+fn valid_a(k: usize, x: u8, v0: u8, v1: u8, v2: u8, v3: u8) -> bool
+    ensures { result ≡ specs.valid_a k x v0 v1 v2 v3 }
+{
+    if k == 0 {
+        true
+    } else if k == 1 {
+        v1 == 0 && (v2 == 0 && half(x, v0) == 7)
+    } else if k == 2 {
+        !(v1 == 0 && (v2 == 0 && half(x, v0) == 7))
+    } else if k == 3 {
+        v0 % 2 == 0
+    } else if k == 4 {
+        v0 % 2 == 1 && v0 / 2 % 2 == 1
+    } else if k == 5 {
+        v0 % 2 == 1 && (v0 / 2 % 2 == 0 && (v1 == 0 || 128 < v1))
+    } else if k == 6 {
+        v0 % 2 == 1 && (v0 / 2 % 2 == 0 && !(v1 == 0 || 128 < v1))
+    } else if k == 7 {
+        v0 != 0
+    } else if k == 8 {
+        v0 == 1
+    } else if k == 9 {
+        v0 != 1
+    } else {
+        true
+    }
+}
+
+#[total]
+fn valid_b(k: usize, x: u8, v0: u8, v1: u8, v2: u8, v3: u8) -> bool
+    ensures { result ≡ specs.valid_b k x v0 v1 v2 v3 }
+{
+    if k == 10 {
+        128 <= v0
+    } else if k == 11 {
+        v0 < 128 && v1 != 0
+    } else if k == 12 {
+        v0 < 128 && v1 == 0
+    } else if k == 13 {
+        v0 != 0
+    } else if k == 14 {
+        v0 == 0
+    } else if k == 15 {
+        256 <= high_of(v0, v1, v2)
+    } else if k == 16 {
+        !(256 <= high_of(v0, v1, v2))
+    } else if k == 17 {
+        v0 == 0
+    } else if k == 18 {
+        v0 != 0
+    } else if k == 19 {
+        0x60 < low(v1 as u16 + (v0 % 2) as u16)
+    } else {
+        true
+    }
+}
+
+#[total]
+fn valid_c(k: usize, x: u8, v0: u8, v1: u8, v2: u8, v3: u8) -> bool
+    ensures { result ≡ specs.valid_c k x v0 v1 v2 v3 }
+{
+    if k == 20 {
+        !(0x60 < low(v1 as u16 + (v0 % 2) as u16))
+    } else if k == 21 {
+        v0 != 0
+    } else if k == 22 {
+        v0 == 0 && (v2 % 128 <= 4 && v1 / 2 % period(gear_of(v2)) == 0)
+    } else if k == 23 {
+        v0 == 0 && (v2 % 128 <= 4 && v1 / 2 % period(gear_of(v2)) != 0)
+    } else if k == 24 {
+        gas_of(v0, v2, v3)
+    } else if k == 25 {
+        !gas_of(v0, v2, v3)
+    } else if k == 26 {
+        32 <= v0 as u16 + rate(v1) as u16
+    } else if k == 27 {
+        !(32 <= v0 as u16 + rate(v1) as u16)
+    } else if k == 28 {
+        true
+    } else if k == 29 {
+        !drags(v0, v1, v2)
+    } else {
+        true
+    }
+}
+
+#[total]
+fn valid_d(k: usize, x: u8, v0: u8, v1: u8, v2: u8, v3: u8) -> bool
+    ensures { result ≡ specs.valid_d k x v0 v1 v2 v3 }
+{
+    if k == 30 {
+        drags(v0, v1, v2)
+    } else if k == 31 {
+        true
+    } else if k == 32 {
+        tidy(v1, v2) && early(v0, v1, v3)
+    } else if k == 33 {
+        tidy(v1, v2) && !early(v0, v1, v3)
+    } else if k == 34 {
+        v0 % 2 == 1 && v1 == 0
+    } else if k == 35 {
+        !(v0 % 2 == 1 && v1 == 0)
+    } else if k == 36 {
+        v0 != 0 && v1 / 2 % 4 == 0
+    } else if k == 37 {
+        !(v0 != 0 && v1 / 2 % 4 == 0)
+    } else {
+        true
+    }
+}
+
+#[total]
+fn valid(k: usize, x: u8, v0: u8, v1: u8, v2: u8, v3: u8) -> bool
+    ensures { result ≡ specs.valid k x v0 v1 v2 v3 }
+{
+    if k < 10 {
+        valid_a(k, x, v0, v1, v2, v3)
+    } else if k < 20 {
+        valid_b(k, x, v0, v1, v2, v3)
+    } else if k < 30 {
+        valid_c(k, x, v0, v1, v2, v3)
+    } else {
+        valid_d(k, x, v0, v1, v2, v3)
+    }
+}
+
+#[total]
+fn chose(s: State, game: u8) -> State
+    requires { game ≤ 1 }
+    ensures {
+        result ≡ specs.lays s
+          [ (0x00, game), (0x39, game), (0x4C, game + 1), (0x4D, 0x0A), (0x0D, 0), (0x02, 1), (0x33, 0xAA), (0x34, 0xAA)
+          , (0x35, 0xAA), (0x36, 0xAA), (0x2B, 4), (0x2C, 4), (0x56, 4), (0x57, 4), (0x54, 0), (0x52, 0x1E), (0x53, 0x1E)
+          , (0x30, 0x1E) ]
+    }
+{
+    let s = lay(lay(lay(lay(lay(lay(s, 0x00, game), 0x39, game), 0x4C, game + 1), 0x4D, 0x0A), 0x0D, 0), 0x02, 1);
+    let s = lay(lay(lay(lay(lay(lay(s, 0x33, 0xAA), 0x34, 0xAA), 0x35, 0xAA), 0x36, 0xAA), 0x2B, 4), 0x2C, 4);
+    lay(lay(lay(lay(lay(lay(s, 0x56, 4), 0x57, 4), 0x54, 0), 0x52, 0x1E), 0x53, 0x1E), 0x30, 0x1E)
+}
+
+#[total]
+fn cleared(s: State) -> State
+    ensures {
+        result ≡ specs.lays s
+          [ (0x39, 0), (0x3A, 0), (0x3B, 0), (0x40, 0), (0x41, 0), (0x42, 0), (0x43, 0), (0x4A, 0), (0x4B, 0), (0x4C, 0)
+          , (0x4D, 0), (0x4E, 0), (0x4F, 0), (0x52, 0), (0x53, 0), (0x54, 0), (0x55, 0), (0x56, 4), (0x57, 4), (0x33, 0xAA)
+          , (0x34, 0xAA), (0x35, 0xAA), (0x36, 0xAA), (0x2B, 4), (0x2C, 4), (0x0D, 0x9F), (0x02, 1) ]
+    }
+{
+    let s = lay(lay(lay(lay(lay(lay(lay(s, 0x39, 0), 0x3A, 0), 0x3B, 0), 0x40, 0), 0x41, 0), 0x42, 0), 0x43, 0);
+    let s = lay(lay(lay(lay(lay(lay(s, 0x4A, 0), 0x4B, 0), 0x4C, 0), 0x4D, 0), 0x4E, 0), 0x4F, 0);
+    let s = lay(lay(lay(lay(lay(lay(s, 0x52, 0), 0x53, 0), 0x54, 0), 0x55, 0), 0x56, 4), 0x57, 4);
+    let s = lay(lay(lay(lay(lay(lay(s, 0x33, 0xAA), 0x34, 0xAA), 0x35, 0xAA), 0x36, 0xAA), 0x2B, 4), 0x2C, 4);
+    lay(lay(s, 0x0D, 0x9F), 0x02, 1)
+}
+
+#[total]
+fn wrote(k: usize, x: u8, v0: u8, v1: u8, v2: u8, v3: u8, s: State) -> State
+    requires { x ≤ 1 }
+    ensures { result ≡ specs.lays s (specs.rams k x v0 v1 v2 v3) }
+{
+    if k == 0 {
+        lay(
+            lay(lay(s, 0x0F, v0 % 2), 0x01, low(v0 as u16 + 1)),
+            0x39,
+            if low(v0 as u16 + 1) == 0 { if v1 == 255 { 128 } else { low(v1 as u16 + 1) } } else { v1 },
+        )
+    } else if k <= 2 {
+        lay(lay(s, 0x2D, v0 / 16), 0x2E, v0 % 16)
+    } else if k == 3 {
+        s
+    } else if k == 4 {
+        lay(s, 0x30, 0)
+    } else if k == 5 {
+        chose(s, low(v2 as u16 + 1) % 2)
+    } else if k == 6 {
+        lay(s, 0x30, if v1 == 0 { 0 } else { v1 - 1 })
+    } else if k == 7 {
+        cleared(s)
+    } else if k == 8 {
+        lay(lay(lay(lay(lay(lay(lay(s, 0x0D, 0), 0x33, 0), 0x34, 0), 0x35, 0), 0x36, 0), 0x37, 0), 0x38, 0)
+    } else if k == 9 {
+        lay(s, 0x0D, if v0 == 0 { 0 } else { v0 - 1 })
+    } else if k == 11 {
+        lay(lay(s, 0x52 + x, 1), 0x28 + x, 0)
+    } else if k == 14 {
+        lay(s, 0x37 + x, low(dadd(v1, 0x34, 0)))
+    } else if k == 15 {
+        lay(lay(lay(lay(s, 0x35 + x, 0x99), 0x33 + x, 0x99), 0x52 + x, 1), 0x28 + x, 0)
+    } else if k == 16 {
+        lay(lay(s, 0x35 + x, low(mid_of(v0, v2))), 0x33 + x, low(high_of(v0, v1, v2)))
+    } else if k == 18 {
+        lay(s, 0x42 + x, low(v0 as u16 + v1 as u16))
+    } else if k == 19 {
+        lay(lay(lay(s, 0x3A + x, low(v1 as u16 + (v0 % 2) as u16)), 0x52 + x, 1), 0x28 + x, 0)
+    } else if k == 20 {
+        lay(s, 0x3A + x, low(v1 as u16 + (v0 % 2) as u16))
+    } else if k == 26 {
+        lay(lay(lay(lay(lay(s, 0x39, 0x0C), 0x28 + x, 0), 0x54 + x, 1), 0x2B + x, 4), 0x4E + x, 0x1A)
+    } else if k == 27 {
+        lay(lay(s, 0x39, 0x0C), 0x28 + x, low(v0 as u16 + rate(v1) as u16))
+    } else if k == 28 {
+        lay(s, 0x28 + x, if v0 < rate(v1) { 0 } else { v0 - rate(v1) })
+    } else if k == 29 || k == 30 {
+        lay(
+            s,
+            0x40 + x,
+            if v0 == 0 || top(v0, v1) == v2 {
+                v2
+            } else if top(v0, v1) < v2 {
+                v2 - 1
+            } else {
+                low(v2 as u16 + 2)
+            },
+        )
+    } else if k == 31 {
+        lay(s, 0x28 + x, if v0 == 0 { low(v1 as u16 + 255) } else { v1 })
+    } else if k == 32 {
+        lay(lay(lay(s, 0x56 + x, 4), 0x54 + x, 0x1D), 0x4C + x, shift_up(v2))
+    } else if k == 33 {
+        lay(
+            lay(s, 0x56 + x, held(v0)),
+            0x4C + x,
+            if held(v0) == v1 {
+                v2
+            } else if held(v0) == 0 {
+                v2 % 128 + 128
+            } else {
+                shift_up(v2)
+            },
+        )
+    } else if k == 38 {
+        lay(
+            lay(
+                s,
+                0x2B + x,
+                if 128 <= lane_of(v0, v1, v2) {
+                    0
+                } else if 8 <= lane_of(v0, v1, v2) {
+                    8
+                } else {
+                    lane_of(v0, v1, v2)
+                },
+            ),
+            0x4A + x,
+            if 8 <= lane_of(v0, v1, v2) { 1 } else { 0 },
+        )
+    } else if k == 39 {
+        lay(s, 0x02, shuffled(v0))
+    } else {
+        s
+    }
+}
+
+#[total]
+fn out_x(k: usize, x: u8, v0: u8) -> Option<u8>
+    ensures { result ≡ specs.out_x k x v0 }
+{
+    if k == 0 {
+        Some(v0 % 2)
+    } else if 8 <= k && k <= 38 {
+        Some(x)
+    } else {
+        None
+    }
+}
+
+#[total]
+fn out_y(k: usize, v1: u8, v2: u8) -> Option<u8>
+    ensures { result ≡ specs.out_y k v1 v2 }
+{
+    if k == 22 || k == 23 {
+        Some(gear_of(v2))
+    } else if 24 <= k && k <= 28 {
+        Some(v1)
+    } else {
+        None
+    }
+}
+
+#[total]
+fn out_c(k: usize, v0: u8, v1: u8) -> Option<bool>
+    ensures { result ≡ specs.out_c k v0 v1 }
+{
+    if k == 14 {
+        Some(256 <= dadd(v1, 0x34, 0))
+    } else if k == 18 {
+        Some(256 <= v0 as u16 + v1 as u16)
+    } else {
+        None
+    }
+}
+
+#[total]
+fn start(k: usize, x: u8, v0: u8, v1: u8, v2: u8, v3: u8) -> State
+    requires { x ≤ 1 }
+    ensures { result ≡ specs.start k x v0 v1 v2 v3 }
+{
+    let s = given(k, x, v0, v1, v2, v3, plain(entry(k), k == 15 || k == 16));
+    State { a: in_a(k, v0), x: in_x(k, x), y: in_y(k, v0, v1), carry: in_c(k, v0, v2), negative: in_n(k, v0), ..s }
+}
+
+#[total]
+fn want(k: usize, x: u8, v0: u8, v1: u8, v2: u8, v3: u8) -> State
+    requires { x ≤ 1 }
+    ensures { result ≡ specs.want k x v0 v1 v2 v3 }
+{
+    let s = wrote(k, x, v0, v1, v2, v3, given(k, x, v0, v1, v2, v3, plain(exit(k), k == 14)));
+    State { x: out_x(k, x, v0), y: out_y(k, v1, v2), carry: out_c(k, v0, v1), ..s }
+}
+
+/// Whether every run from `start` stays in a closed set of states until it is at `want`'s
+/// address, there in a state that says all that `want` says, and never at the top before.
+#[total]
+fn hop(rom: &[u8], start: &State, want: &State, limit: usize) -> bool
+    requires { limit ≤ 1000000 }
+    ensures { result ≡ true → specs.Hop rom.now start.now want.now }
+{
+    if start.pc == want.pc || start.pc == TOP {
+        return false;
+    }
+    let mut seen: Vec<State> = Vec::new();
+    let mut first: Vec<usize> = Vec::new();
+    let mut second: Vec<usize> = Vec::new();
+    search(rom, *start, *start, want.pc, limit, false, &mut seen, &mut first, &mut second);
+    starts(rom, &seen, &first, &second, start, start, want.pc, TOP, Goal::Block(*want))
+}
+
+/// How many states the search may look at. Only the tachometer's display and the two loops
+/// that clear memory need more than a few.
+#[total]
+fn limit(k: usize) -> usize
+    ensures { result ≤ 2000 }
+{
+    if k == 39 {
+        2000
+    } else if k == 5 || k == 7 {
+        1500
+    } else if k == 0 {
+        400
+    } else {
+        120
+    }
+}
+
+#[total]
+fn case(rom: &[u8], k: usize, x: u8, v0: u8, v1: u8, v2: u8, v3: u8) -> bool
+    requires { x ≤ 1 }
+    ensures { result ≡ true → specs.Case rom.now k x v0 v1 v2 v3 }
+{
+    if !valid(k, x, v0, v1, v2, v3) {
+        return true;
+    }
+    hop(rom, &start(k, x, v0, v1, v2, v3), &want(k, x, v0, v1, v2, v3), limit(k))
+}
+
+#[total]
+fn sweep3(rom: &[u8], k: usize, x: u8, v0: u8, v1: u8, v2: u8, b3: u16) -> bool
+    requires { x ≤ 1 }
+    requires small { b3 ≤ 256 }
+    ensures { result ≡ true → (w3 : ℕ) → w3 < b3 → specs.Case rom.now k x v0 v1 v2 w3 }
+{
+    let mut v: u16 = 0;
+    while v < b3 {
+        if !case(rom, k, x, v0, v1, v2, v as u8) {
+            return false;
+        }
+        v += 1;
+    }
+    true
+}
+
+#[total]
+fn sweep2(rom: &[u8], k: usize, x: u8, v0: u8, v1: u8, b2: u16, b3: u16) -> bool
+    requires { x ≤ 1 }
+    requires small { (b2 ≤ 256) × (b3 ≤ 256) }
+    ensures { result ≡ true → (w2 w3 : ℕ) → w2 < b2 → w3 < b3 → specs.Case rom.now k x v0 v1 w2 w3 }
+{
+    let mut v: u16 = 0;
+    while v < b2 {
+        if !sweep3(rom, k, x, v0, v1, v as u8, b3) {
+            return false;
+        }
+        v += 1;
+    }
+    true
+}
+
+#[total]
+fn sweep1(rom: &[u8], k: usize, x: u8, v0: u8, b1: u16, b2: u16, b3: u16) -> bool
+    requires { x ≤ 1 }
+    requires small { (b1 ≤ 256) × (b2 ≤ 256) × (b3 ≤ 256) }
+    ensures { result ≡ true → (w1 w2 w3 : ℕ) → w1 < b1 → w2 < b2 → w3 < b3 → specs.Case rom.now k x v0 w1 w2 w3 }
+{
+    let mut v: u16 = 0;
+    while v < b1 {
+        if !sweep2(rom, k, x, v0, v as u8, b2, b3) {
+            return false;
+        }
+        v += 1;
+    }
+    true
+}
+
+/// Whether block k does what the table says, for player x and every value that it starts from.
+#[total]
+fn sweep(rom: &[u8], k: usize, x: u8) -> bool
+    requires { x ≤ 1 }
+    ensures { result ≡ true → specs.Swept rom.now k x }
+{
+    let (b0, b1, b2, b3) = bounds(k);
+    let mut v: u16 = 0;
+    while v < b0 {
+        if !sweep1(rom, k, x, v as u8, b1, b2, b3) {
+            return false;
+        }
+        v += 1;
+    }
+    true
+}
+
+/// Whether every block does what the table says.
+#[total]
+pub fn blocks(rom: &[u8]) -> bool
+    ensures { result ≡ true → specs.Sweeps rom.now }
+{
+    let mut k = 0;
+    while k < 40 {
+        if !sweep(rom, k, 0) || !sweep(rom, k, 1) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}

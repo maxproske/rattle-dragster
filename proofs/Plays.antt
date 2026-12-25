@@ -1,0 +1,1114 @@
+-- The blocks joined: from the end of a picture the game's code changes its bytes as `frame`
+-- says and comes back to the top, for a cartridge whose blocks the checker has swept.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, leb, length, ltb, not, refl, true, ℕ, ⊤, ◌∷◌,
+    ◌%◌, ◌&&◌, ◌||◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.cpu.types use Cpu
+from Rattle.dragster.types use frame-Car as Car, frame-Game as Game, frame-Input as Input
+from Rattle.dragster.specs.Atari use Atari
+from Rattle.dragster.specs.Bound use At, Between, Drawn, Plays, Reached, Tidy, TidyCar, Wired
+from Rattle.dragster.specs.Rules use period, rate
+from Rattle.dragster.specs.Frame use
+    active, beat, before, clocked, counted, dadd, driven, engine, frame, gas, high_sum, low_sum, mid_sum, mine, moved,
+    next_game, played, pull, pulled, put, reset, resets, revved, selected, shifted, shuffled, steered, stick, stopped, stops, ticked,
+    top, view, woken
+from Rattle.dragster.specs.Abstract use Fits, cared, viewed
+from Rattle.dragster.specs.Blocks use
+    Swept, Sweeps, bounds, cells, drags, early, gas_of, gear_of, half, held, high_of, mid_of, tidy, entry, exit, in_a, in_c, in_n, in_x, in_y, out_c, out_x, out_y, rams, valid
+from Rattle.dragster.crate.proofs.Boots use view-same
+from Rattle.dragster.crate.proofs.Car use before-rest, engine-rest, goes-on, pull-small, revved-tidy
+from Rattle.dragster.crate.proofs.Pick use below, skipped, taken, zero-is
+from Rattle.dragster.crate.proofs.Hops use Ended, Fed, Leads, leads-map, leads-or, leads-then, over, step
+
+-- The processor between two blocks.
+abbrev pub Here : ℕ → Bool → Cpu → Atari → Type 0
+Here pc d c b = (c.pc ≡ pc) × (c.s ≡ 0xFF) × (c.decimal ≡ d) × Wired c
+
+-- The game after a block, from the bytes that the block wrote.
+pub view-over : (ram now : ℕ → ℕ) (ws : List (ℕ × ℕ))
+  → ((j : ℕ) → j < 128 → cared j ≡ true → now j % 256 ≡ over ws j (ram j % 256))
+  → view now ≡ view (λ j. over ws j (ram j % 256))
+view-over ram now ws same =
+  view-same now (λ j. over ws j (ram j % 256))
+    (λ j lt read. omega only (same j lt (grind_qf only read)))
+
+-- ---- The frame counter
+
+tick-view : (ram : ℕ → ℕ)
+  → view (λ j. over (rams 0 0 (ram 1 % 256) (ram 0x39 % 256) 0 0) j (ram j % 256)) ≡ ticked (view ram)
+tick-view ram = grind_qf
+
+pub ticks : (rom : List ℕ) → Swept rom 0 0 → (world : ℕ → ℕ) (c : Cpu) (b : Atari) → Drawn c b
+  → Leads rom world c b (λ c' b'. Here 0xF2CB false c' b' × (c'.x ≡ active (view b.ram))
+      × (view b'.ram ≡ ticked (view b.ram)) × (b'.ram 0x0F % 256 ≡ active (view b.ram)))
+ticks rom swept world c b drawn =
+  let v0 = b.ram 1 % 256 in
+  let v1 = b.ram 0x39 % 256 in
+  leads-map {P = Ended 0 0 v0 v1 0 0 b.ram}
+    {Q = λ c' b'. Here 0xF2CB false c' b' × (c'.x ≡ active (view b.ram))
+      × (view b'.ram ≡ ticked (view b.ram)) × (b'.ram 0x0F % 256 ≡ active (view b.ram))}
+    (step rom 0 0 swept world c b v0 v1 0 0 omega omega omega omega refl drawn.0 drawn.1 drawn.2
+      (drawn.3, drawn.4, drawn.5, omega only drawn.1) tt tt tt tt tt (refl, (refl, tt)))
+    (λ c' b' e.
+      ( (e.0, e.1, e.2, e.3), e.4
+      , view-over b.ram b'.ram (rams 0 0 v0 v1 0 0) e.7 ∙ tick-view b.ram
+      , e.7 0x0F omega refl ))
+
+-- ---- One player's turn: the car of player x, between two blocks
+
+both : (P : ℕ → Type 0) → P 0 → P 1 → (x : ℕ) → x < 2 → P x
+both P none one x lt =
+  let cases : (x ≡ 0) ⊎ (x ≡ 1) = omega in
+  elim cases [ inl is ↦ subst P (sym is) none | inr is ↦ subst P (sym is) one ]
+
+decide : (o : Bool) → (o ≡ true) ⊎ (o ≡ false)
+decide true = inl refl
+decide false = inr refl
+
+-- The game is G but for x's car and the idle timer; the stick's half and the turn are kept.
+abbrev pub Seat : ℕ → Bool → Game → ℕ → ℕ → Car → ℕ → Cpu → Atari → Type 0
+Seat pc d G x nib car idle c b =
+  Here pc d c b × (c.x ≡ x) × (view b.ram ≡ record (put G x car) { idle = idle })
+  × (b.ram (0x2D + x) % 256 ≡ nib) × (b.ram 0x0F % 256 ≡ x)
+
+-- The bytes of RAM, by what the game is.
+abbrev Facts : (ℕ → ℕ) → Game → Car → ℕ → ℕ → Type 0
+Facts ram G car idle x =
+  (ram 0x00 % 256 ≡ G.game) × (ram 0x01 % 256 ≡ G.count) × (ram 0x02 % 256 ≡ G.chance) × (ram 0x0D % 256 ≡ G.wait)
+  × (ram 0x39 % 256 ≡ idle) × (ram (0x28 + x) % 256 ≡ car.tach) × (ram (0x2B + x) % 256 ≡ car.lane)
+  × (ram (0x33 + x) % 256 ≡ car.high) × (ram (0x35 + x) % 256 ≡ car.mid) × (ram (0x37 + x) % 256 ≡ car.low)
+  × (ram (0x3A + x) % 256 ≡ car.far) × (ram (0x40 + x) % 256 ≡ car.speed) × (ram (0x42 + x) % 256 ≡ car.part)
+  × (ram (0x4A + x) % 256 ≡ car.scrape) × (ram (0x4C + x) % 256 ≡ car.gear) × (ram (0x4E + x) % 256 ≡ car.blown)
+  × (ram (0x52 + x) % 256 ≡ car.off) × (ram (0x54 + x) % 256 ≡ car.out) × (ram (0x56 + x) % 256 ≡ car.shift)
+
+abbrev Viewed : (ℕ → ℕ) → Game → Car → ℕ → ℕ → Type 0
+Viewed ram G car idle x = view ram ≡ record (put G x car) { idle = idle }
+
+facts : (ram : ℕ → ℕ) (G : Game) (car : Car) (idle x : ℕ) → x < 2 → Viewed ram G car idle x → Facts ram G car idle x
+facts ram G car idle =
+  both (λ x. Viewed ram G car idle x → Facts ram G car idle x)
+    (λ e.
+      ( ap (λ g. g.game) e, ap (λ g. g.count) e, ap (λ g. g.chance) e, ap (λ g. g.wait) e, ap (λ g. g.idle) e
+      , ap (λ g. g.one.tach) e, ap (λ g. g.one.lane) e, ap (λ g. g.one.high) e, ap (λ g. g.one.mid) e
+      , ap (λ g. g.one.low) e, ap (λ g. g.one.far) e, ap (λ g. g.one.speed) e, ap (λ g. g.one.part) e
+      , ap (λ g. g.one.scrape) e, ap (λ g. g.one.gear) e, ap (λ g. g.one.blown) e, ap (λ g. g.one.off) e
+      , ap (λ g. g.one.out) e, ap (λ g. g.one.shift) e ))
+    (λ e.
+      ( ap (λ g. g.game) e, ap (λ g. g.count) e, ap (λ g. g.chance) e, ap (λ g. g.wait) e, ap (λ g. g.idle) e
+      , ap (λ g. g.two.tach) e, ap (λ g. g.two.lane) e, ap (λ g. g.two.high) e, ap (λ g. g.two.mid) e
+      , ap (λ g. g.two.low) e, ap (λ g. g.two.far) e, ap (λ g. g.two.speed) e, ap (λ g. g.two.part) e
+      , ap (λ g. g.two.scrape) e, ap (λ g. g.two.gear) e, ap (λ g. g.two.blown) e, ap (λ g. g.two.off) e
+      , ap (λ g. g.two.out) e, ap (λ g. g.two.shift) e ))
+
+-- One block of the turn.
+turn : (rom : List ℕ) (k x : ℕ) → Swept rom k x → 10 ≤ k → k ≤ 38 → x < 2 → (world : ℕ → ℕ) (c : Cpu) (b : Atari)
+  (G : Game) (nib : ℕ) (car : Car) (idle v0 v1 v2 v3 : ℕ) (after : Car) (rest : ℕ)
+  → Seat (entry k) (eqb k 15 || eqb k 16) G x nib car idle c b
+  → v0 < (bounds k).0 → v1 < (bounds k).1 → v2 < (bounds k).2 → v3 < (bounds k).3 → valid k x v0 v1 v2 v3 ≡ true
+  → Fits (in_y k v0 v1) c.y → Fits (in_c k v0 v2) c.carry → Fits (in_n k v0) c.negative
+  → Fed (cells k x v0 v1 v2 v3) b.ram
+  → view (λ j. over (rams k x v0 v1 v2 v3) j (b.ram j % 256)) ≡ record (put G x after) { idle = rest }
+  → ((d : ℕ) → (over (rams k x v0 v1 v2 v3) (0x2D + x) d ≡ d) × (over (rams k x v0 v1 v2 v3) 0x0F d ≡ d))
+  → Leads rom world c b (λ c' b'. Seat (exit k) (eqb k 14) G x nib after rest c' b'
+      × Fits (out_y k v1 v2) c'.y × Fits (out_c k v0 v1) c'.carry)
+turn rom k x swept lo hi lt world c b G nib car idle v0 v1 v2 v3 after rest seat lt0 lt1 lt2 lt3 ok fy fc fn fed pure
+    keeps =
+  let ina : in_a k v0 ≡ None = grind_qf only lo in
+  let inx : in_x k x ≡ Some x = grind_qf only lo in
+  let outx : out_x k x v0 ≡ Some x = grind_qf only (lo, hi) in
+  let care : cared (0x2D + x) ≡ true = both (λ i. cared (0x2D + i) ≡ true) refl refl x lt in
+  leads-map {P = Ended k x v0 v1 v2 v3 b.ram}
+    {Q = λ c' b'. Seat (exit k) (eqb k 14) G x nib after rest c' b' × Fits (out_y k v1 v2) c'.y × Fits (out_c k v0 v1) c'.carry}
+    (step rom k x swept world c b v0 v1 v2 v3 lt0 lt1 lt2 lt3 ok seat.0.0 seat.0.1 seat.0.2 seat.0.3
+      (subst (λ o. Fits o c.a) (sym ina) tt) (subst (λ o. Fits o c.x) (sym inx) seat.1) fy fc fn fed)
+    (λ c' b' e.
+      ( ( (e.0, e.1, e.2, e.3), subst (λ o. Fits o c'.x) outx e.4
+        , view-over b.ram b'.ram (rams k x v0 v1 v2 v3) e.7 ∙ pure
+        , e.7 (0x2D + x) (omega only lt) care ∙ ((keeps (b.ram (0x2D + x) % 256)).0 ∙ seat.3)
+        , e.7 0x0F omega refl ∙ ((keeps (b.ram 0x0F % 256)).1 ∙ seat.4) )
+      , e.5, e.6 ))
+
+-- A block that writes nothing.
+pure-none : (ram : ℕ → ℕ) (g : Game) → view ram ≡ g → view (λ j. ram j % 256) ≡ g
+pure-none ram g e = view-same (λ j. ram j % 256) ram (λ j lt read. omega) ∙ e
+
+-- ---- The random byte, and back to the top
+
+abbrev Ends : Game → Cpu → Atari → Type 0
+Ends g c b = At c b × (view b.ram ≡ g)
+
+abbrev P39 : (ℕ → ℕ) → Game → Car → ℕ → ℕ → Type 0
+P39 ram G car idle x =
+  Viewed ram G car idle x
+  → view (λ j. over (rams 39 x G.chance 0 0 0) j (ram j % 256))
+    ≡ record (put G x car) { idle = idle; chance = shuffled G.chance }
+
+p39 : (ram : ℕ → ℕ) (G : Game) (car : Car) (idle x : ℕ) → x < 2 → P39 ram G car idle x
+p39 ram G car idle = both (P39 ram G car idle) (λ e. grind_qf only e) (λ e. grind_qf only e)
+
+tail : (rom : List ℕ) (x : ℕ) → Swept rom 39 x → x < 2 → (world : ℕ → ℕ) (c : Cpu) (b : Atari) (G : Game) (nib : ℕ)
+  (car : Car) (idle : ℕ) → Seat 0xF4A4 false G x nib car idle c b
+  → Leads rom world c b (Ends (record (put G x car) { idle = idle; chance = shuffled G.chance }))
+tail rom x swept lt world c b G nib car idle seat =
+  let f = facts b.ram G car idle x lt seat.2 in
+  leads-map {P = Ended 39 x G.chance 0 0 0 b.ram} {Q = Ends (record (put G x car) { idle = idle; chance = shuffled G.chance })}
+    (step rom 39 x swept world c b G.chance 0 0 0 (omega only f.2) omega omega omega refl seat.0.0 seat.0.1 seat.0.2
+      seat.0.3 tt seat.1 tt tt tt (f.2, tt))
+    (λ c' b' e.
+      ( (e.0, e.1, e.2, e.3.0, e.3.1, e.3.2, omega only (e.7 0x0F omega refl, seat.4, lt))
+      , view-over b.ram b'.ram (rams 39 x G.chance 0 0 0) e.7 ∙ p39 b.ram G car idle x lt seat.2 ))
+
+swept : (rom : List ℕ) → Sweeps rom → (k x : ℕ) → k < 40 → x < 2 → Swept rom k x
+swept rom all k x small lt = both (λ i. Swept rom k i) (all k small).0 (all k small).1 x lt
+
+-- ---- Game 2: steering
+
+abbrev P38 : (ℕ → ℕ) → Game → Car → ℕ → ℕ → ℕ → Type 0
+P38 ram G car idle nib x =
+  Viewed ram G car idle x → (eqb (G.game % 2) 1 && eqb car.blown 0) ≡ true
+  → (not (eqb car.speed 0) && eqb (G.count / 2 % 4) 0) ≡ true
+  → view (λ j. over (rams 38 x nib car.lane G.chance 0) j (ram j % 256))
+    ≡ record (put G x (steered G.game G.count G.chance nib car)) { idle = idle }
+
+p38 : (ram : ℕ → ℕ) (G : Game) (car : Car) (idle nib x : ℕ) → x < 2 → P38 ram G car idle nib x
+p38 ram G car idle nib =
+  both (P38 ram G car idle nib) (λ e on go. grind_qf only (e, on, go)) (λ e on go. grind_qf only (e, on, go))
+
+steer : (rom : List ℕ) (x : ℕ) → Sweeps rom → x < 2 → (world : ℕ → ℕ) (c : Cpu) (b : Atari) (G : Game) (nib : ℕ)
+  (car : Car) (idle : ℕ) → Seat 0xF466 false G x nib car idle c b → G.game ≤ 1 → nib < 16
+  → Leads rom world c b (Seat 0xF4A4 false G x nib (steered G.game G.count G.chance nib car) idle)
+steer rom x all lt world c b G nib car idle seat game small =
+  let f = facts b.ram G car idle x lt seat.2 in
+  let goal = steered G.game G.count G.chance nib car in
+  elim (decide (eqb (G.game % 2) 1 && eqb car.blown 0)) [
+    inr off ↦
+      let same : car ≡ goal = grind_qf only off in
+      subst (λ t. Leads rom world c b (Seat 0xF4A4 false G x nib t idle)) same
+        (leads-map
+          (turn rom 35 x (swept rom all 35 x omega lt) omega omega lt world c b G nib car idle G.game car.blown 0 0 car idle
+            seat (omega only game) (omega only f.15) omega omega (ap not off) tt tt tt (f.0, (f.15, tt))
+            (pure-none b.ram (record (put G x car) { idle = idle }) seat.2) (λ d. (refl, refl)))
+          (λ c' b' r. r.0))
+  | inl on ↦
+      leads-then
+        (turn rom 34 x (swept rom all 34 x omega lt) omega omega lt world c b G nib car idle G.game car.blown 0 0 car idle
+          seat (omega only game) (omega only f.15) omega omega on tt tt tt (f.0, (f.15, tt))
+          (pure-none b.ram (record (put G x car) { idle = idle }) seat.2) (λ d. (refl, refl)))
+        (λ c1 b1 r1.
+          let f1 = facts b1.ram G car idle x lt r1.0.2 in
+          elim (decide (not (eqb car.speed 0) && eqb (G.count / 2 % 4) 0)) [
+            inr off ↦
+              let same : car ≡ goal = grind_qf only off in
+              subst (λ t. Leads rom world c1 b1 (Seat 0xF4A4 false G x nib t idle)) same
+                (leads-map
+                  (turn rom 37 x (swept rom all 37 x omega lt) omega omega lt world c1 b1 G nib car idle car.speed G.count
+                    0 0 car idle r1.0 (omega only f1.11) (omega only f1.1) omega omega (ap not off) tt tt tt
+                    (f1.11, (f1.1, tt)) (pure-none b1.ram (record (put G x car) { idle = idle }) r1.0.2)
+                    (λ d. (refl, refl)))
+                  (λ c' b' r. r.0))
+          | inl go ↦
+              leads-then
+                (turn rom 36 x (swept rom all 36 x omega lt) omega omega lt world c1 b1 G nib car idle car.speed G.count
+                  0 0 car idle r1.0 (omega only f1.11) (omega only f1.1) omega omega go tt tt tt (f1.11, (f1.1, tt))
+                  (pure-none b1.ram (record (put G x car) { idle = idle }) r1.0.2) (λ d. (refl, refl)))
+                (λ c2 b2 r2.
+                  let f2 = facts b2.ram G car idle x lt r2.0.2 in
+                  leads-map
+                    (turn rom 38 x (swept rom all 38 x omega lt) omega omega lt world c2 b2 G nib car idle nib car.lane
+                      G.chance 0 goal idle r2.0 (omega only small) (omega only f2.6) (omega only f2.2) omega refl tt tt
+                      tt (r2.0.3, (f2.6, (f2.2, tt))) (p38 b2.ram G car idle nib x lt r2.0.2 on go)
+                      (λ d. (grind_qf, grind_qf)))
+                    (λ c' b' r. r.0))
+          ])
+  ]
+
+-- ---- The clutch
+
+abbrev P32 : (ℕ → ℕ) → Game → Car → ℕ → ℕ → ℕ → Type 0
+P32 ram G car idle nib x =
+  Viewed ram G car idle x → early nib car.shift G.wait ≡ true
+  → view (λ j. over (rams 32 x nib car.shift car.gear G.wait) j (ram j % 256))
+    ≡ record (put G x (shifted G.wait nib car)) { idle = idle }
+
+p32 : (ram : ℕ → ℕ) (G : Game) (car : Car) (idle nib x : ℕ) → x < 2 → P32 ram G car idle nib x
+p32 ram G car idle nib = both (P32 ram G car idle nib) (λ e on. grind_qf only (e, on)) (λ e on. grind_qf only (e, on))
+
+abbrev P33 : (ℕ → ℕ) → Game → Car → ℕ → ℕ → ℕ → Type 0
+P33 ram G car idle nib x =
+  Viewed ram G car idle x → early nib car.shift G.wait ≡ false → car.gear % 128 ≤ 4
+  → car.shift ≡ cond (leb 128 car.gear) 0 4
+  → view (λ j. over (rams 33 x nib car.shift car.gear G.wait) j (ram j % 256))
+    ≡ record (put G x (shifted G.wait nib car)) { idle = idle }
+
+p33 : (ram : ℕ → ℕ) (G : Game) (car : Car) (idle nib x : ℕ) → x < 2 → P33 ram G car idle nib x
+p33 ram G car idle nib =
+  both (P33 ram G car idle nib) (λ e off gear tie. grind_qf only (e, off, gear, tie))
+    (λ e off gear tie. grind_qf only (e, off, gear, tie))
+
+shift : (rom : List ℕ) (x : ℕ) → Sweeps rom → x < 2 → (world : ℕ → ℕ) (c : Cpu) (b : Atari) (G : Game) (nib : ℕ)
+  (car : Car) (idle : ℕ) → Seat 0xF43B false G x nib car idle c b → nib < 16 → G.wait ≤ 0x9F → car.gear % 128 ≤ 4
+  → car.shift ≡ cond (leb 128 car.gear) 0 4
+  → Leads rom world c b (Seat 0xF466 false G x nib (shifted G.wait nib car) idle)
+shift rom x all lt world c b G nib car idle seat small wait gear tie =
+  let f = facts b.ram G car idle x lt seat.2 in
+  let goal = shifted G.wait nib car in
+  let neat : tidy car.shift car.gear ≡ true = grind_qf only (gear, tie) in
+  let five : car.shift < 5 = grind_qf only tie in
+  elim (decide (early nib car.shift G.wait)) [
+    inl on ↦
+      leads-map
+        (turn rom 32 x (swept rom all 32 x omega lt) omega omega lt world c b G nib car idle nib car.shift car.gear G.wait
+          goal idle seat (omega only small) five (omega only (gear, f.14)) (omega only wait) (grind_qf only (neat, on))
+          tt tt tt (seat.3, (f.18, (f.14, (f.3, tt)))) (p32 b.ram G car idle nib x lt seat.2 on)
+          (λ d. (grind_qf, grind_qf)))
+        (λ c' b' r. r.0)
+  | inr off ↦
+      leads-map
+        (turn rom 33 x (swept rom all 33 x omega lt) omega omega lt world c b G nib car idle nib car.shift car.gear G.wait
+          goal idle seat (omega only small) five (omega only (gear, f.14)) (omega only wait) (grind_qf only (neat, off))
+          tt tt tt (seat.3, (f.18, (f.14, (f.3, tt)))) (p33 b.ram G car idle nib x lt seat.2 off gear tie)
+          (λ d. (grind_qf, grind_qf)))
+        (λ c' b' r. r.0)
+  ]
+
+-- ---- The gear pulls the car
+
+abbrev P29 : (ℕ → ℕ) → Game → Car → ℕ → ℕ → ℕ → Type 0
+P29 ram G car idle y x =
+  Viewed ram G car idle x → drags y car.tach car.speed ≡ false
+  → view (λ j. over (rams 29 x y car.tach car.speed 0) j (ram j % 256)) ≡ record (put G x (pulled y car)) { idle = idle }
+
+p29 : (ram : ℕ → ℕ) (G : Game) (car : Car) (idle y x : ℕ) → x < 2 → P29 ram G car idle y x
+p29 ram G car idle y = both (P29 ram G car idle y) (λ e off. grind_qf only (e, off)) (λ e off. grind_qf only (e, off))
+
+abbrev P30 : (ℕ → ℕ) → Game → Car → ℕ → ℕ → ℕ → Type 0
+P30 ram G car idle y x =
+  Viewed ram G car idle x → drags y car.tach car.speed ≡ true
+  → view (λ j. over (rams 30 x y car.tach car.speed 0) j (ram j % 256))
+    ≡ record (put G x (record car { speed = (car.speed + 2) % 256 })) { idle = idle }
+
+p30 : (ram : ℕ → ℕ) (G : Game) (car : Car) (idle y x : ℕ) → x < 2 → P30 ram G car idle y x
+p30 ram G car idle y = both (P30 ram G car idle y) (λ e on. grind_qf only (e, on)) (λ e on. grind_qf only (e, on))
+
+abbrev P31 : (ℕ → ℕ) → Game → Car → ℕ → ℕ → Type 0
+P31 ram G car idle x =
+  Viewed ram G car idle x
+  → view (λ j. over (rams 31 x car.blown car.tach 0 0) j (ram j % 256))
+    ≡ record (put G x (record car { tach = cond (eqb car.blown 0) ((car.tach + 255) % 256) car.tach })) { idle = idle }
+
+p31 : (ram : ℕ → ℕ) (G : Game) (car : Car) (idle x : ℕ) → x < 2 → P31 ram G car idle x
+p31 ram G car idle = both (P31 ram G car idle) (λ e. grind_qf only e) (λ e. grind_qf only e)
+
+tug : (rom : List ℕ) (x : ℕ) → Sweeps rom → x < 2 → (world : ℕ → ℕ) (c : Cpu) (b : Atari) (G : Game) (nib : ℕ)
+  (car : Car) (idle y : ℕ) → Seat 0xF401 false G x nib car idle c b → c.y ≡ y → y ≤ 4 → car.tach ≤ 31
+  → Leads rom world c b (Seat 0xF43B false G x nib (pulled y car) idle)
+tug rom x all lt world c b G nib car idle y seat gear low revs =
+  let f = facts b.ram G car idle x lt seat.2 in
+  elim (decide (drags y car.tach car.speed)) [
+    inr off ↦
+      leads-map
+        (turn rom 29 x (swept rom all 29 x omega lt) omega omega lt world c b G nib car idle y car.tach car.speed 0
+          (pulled y car) idle seat (omega only low) (omega only revs) (omega only f.11) omega (ap not off) gear tt tt
+          (f.5, (f.11, tt)) (p29 b.ram G car idle y x lt seat.2 off) (λ d. (grind_qf, grind_qf)))
+        (λ c' b' r. r.0)
+  | inl on ↦
+      let faster : Car = record car { speed = (car.speed + 2) % 256 } in
+      leads-then
+        (turn rom 30 x (swept rom all 30 x omega lt) omega omega lt world c b G nib car idle y car.tach car.speed 0
+          faster idle seat (omega only low) (omega only revs) (omega only f.11) omega on gear tt tt
+          (f.5, (f.11, tt)) (p30 b.ram G car idle y x lt seat.2 on) (λ d. (grind_qf, grind_qf)))
+        (λ c1 b1 r1.
+          let f1 = facts b1.ram G faster idle x lt r1.0.2 in
+          let same : record faster { tach = cond (eqb car.blown 0) ((car.tach + 255) % 256) car.tach } ≡ pulled y car =
+            grind_qf only on in
+          subst (λ t. Leads rom world c1 b1 (Seat 0xF43B false G x nib t idle)) same
+            (leads-map
+              (turn rom 31 x (swept rom all 31 x omega lt) omega omega lt world c1 b1 G nib faster idle car.blown car.tach
+                0 0 (record faster { tach = cond (eqb car.blown 0) ((car.tach + 255) % 256) car.tach }) idle r1.0
+                (omega only f1.15) (omega only revs) omega omega refl tt tt tt (f1.15, (f1.5, tt))
+                (p31 b1.ram G faster idle x lt r1.0.2) (λ d. (grind_qf, grind_qf)))
+              (λ c' b' r. r.0)))
+  ]
+
+-- ---- What a block wrote, as a change to x's car
+
+abbrev Wrote : (ℕ → List (ℕ × ℕ)) → (ℕ → ℕ) → Game → Car → ℕ → Car → ℕ → ℕ → Type 0
+Wrote ws ram G car idle after rest x =
+  Viewed ram G car idle x → view (λ j. over (ws x) j (ram j % 256)) ≡ record (put G x after) { idle = rest }
+
+w-low : (ram : ℕ → ℕ) (G : Game) (car : Car) (idle : ℕ) (v : ℕ) → v < 256 → (x : ℕ) → x < 2
+  → Wrote (λ x. [ (0x37 + x, v) ]) ram G car idle (record car { low = v }) idle x
+w-low ram G car idle v sv =
+  both (Wrote (λ x. [ (0x37 + x, v) ]) ram G car idle (record car { low = v }) idle)
+    (λ e. grind_qf only (e, sv)) (λ e. grind_qf only (e, sv))
+
+w-clock : (ram : ℕ → ℕ) (G : Game) (car : Car) (idle : ℕ) (m h : ℕ) → m < 256 → h < 256 → (x : ℕ) → x < 2
+  → Wrote (λ x. [ (0x35 + x, m), (0x33 + x, h) ]) ram G car idle (record car { mid = m; high = h }) idle x
+w-clock ram G car idle m h sm sh =
+  both (Wrote (λ x. [ (0x35 + x, m), (0x33 + x, h) ]) ram G car idle (record car { mid = m; high = h }) idle)
+    (λ e. grind_qf only (e, sm, sh)) (λ e. grind_qf only (e, sm, sh))
+
+w-full : (ram : ℕ → ℕ) (G : Game) (car : Car) (idle : ℕ) (x : ℕ) → x < 2
+  → Wrote (λ x. [ (0x35 + x, 0x99), (0x33 + x, 0x99), (0x52 + x, 1), (0x28 + x, 0) ]) ram G car idle (record car { mid = 0x99; high = 0x99; off = 1; tach = 0 }) idle x
+w-full ram G car idle =
+  both (Wrote (λ x. [ (0x35 + x, 0x99), (0x33 + x, 0x99), (0x52 + x, 1), (0x28 + x, 0) ]) ram G car idle (record car { mid = 0x99; high = 0x99; off = 1; tach = 0 }) idle)
+    (λ e. grind_qf only e) (λ e. grind_qf only e)
+
+w-off : (ram : ℕ → ℕ) (G : Game) (car : Car) (idle : ℕ) (x : ℕ) → x < 2
+  → Wrote (λ x. [ (0x52 + x, 1), (0x28 + x, 0) ]) ram G car idle (record car { off = 1; tach = 0 }) idle x
+w-off ram G car idle =
+  both (Wrote (λ x. [ (0x52 + x, 1), (0x28 + x, 0) ]) ram G car idle (record car { off = 1; tach = 0 }) idle)
+    (λ e. grind_qf only e) (λ e. grind_qf only e)
+
+w-part : (ram : ℕ → ℕ) (G : Game) (car : Car) (idle : ℕ) (v : ℕ) → v < 256 → (x : ℕ) → x < 2
+  → Wrote (λ x. [ (0x42 + x, v) ]) ram G car idle (record car { part = v }) idle x
+w-part ram G car idle v sv =
+  both (Wrote (λ x. [ (0x42 + x, v) ]) ram G car idle (record car { part = v }) idle)
+    (λ e. grind_qf only (e, sv)) (λ e. grind_qf only (e, sv))
+
+w-faroff : (ram : ℕ → ℕ) (G : Game) (car : Car) (idle : ℕ) (v : ℕ) → v < 256 → (x : ℕ) → x < 2
+  → Wrote (λ x. [ (0x3A + x, v), (0x52 + x, 1), (0x28 + x, 0) ]) ram G car idle (record car { far = v; off = 1; tach = 0 }) idle x
+w-faroff ram G car idle v sv =
+  both (Wrote (λ x. [ (0x3A + x, v), (0x52 + x, 1), (0x28 + x, 0) ]) ram G car idle (record car { far = v; off = 1; tach = 0 }) idle)
+    (λ e. grind_qf only (e, sv)) (λ e. grind_qf only (e, sv))
+
+w-far : (ram : ℕ → ℕ) (G : Game) (car : Car) (idle : ℕ) (v : ℕ) → v < 256 → (x : ℕ) → x < 2
+  → Wrote (λ x. [ (0x3A + x, v) ]) ram G car idle (record car { far = v }) idle x
+w-far ram G car idle v sv =
+  both (Wrote (λ x. [ (0x3A + x, v) ]) ram G car idle (record car { far = v }) idle)
+    (λ e. grind_qf only (e, sv)) (λ e. grind_qf only (e, sv))
+
+w-blow : (ram : ℕ → ℕ) (G : Game) (car : Car) (idle : ℕ) (x : ℕ) → x < 2
+  → Wrote (λ x. [ (0x39, 0x0C), (0x28 + x, 0), (0x54 + x, 1), (0x2B + x, 4), (0x4E + x, 0x1A) ]) ram G car idle (record car { tach = 0; out = 1; lane = 4; blown = 0x1A }) 0x0C x
+w-blow ram G car idle =
+  both (Wrote (λ x. [ (0x39, 0x0C), (0x28 + x, 0), (0x54 + x, 1), (0x2B + x, 4), (0x4E + x, 0x1A) ]) ram G car idle (record car { tach = 0; out = 1; lane = 4; blown = 0x1A }) 0x0C)
+    (λ e. grind_qf only e) (λ e. grind_qf only e)
+
+w-rev : (ram : ℕ → ℕ) (G : Game) (car : Car) (idle : ℕ) (v : ℕ) → v < 256 → (x : ℕ) → x < 2
+  → Wrote (λ x. [ (0x39, 0x0C), (0x28 + x, v) ]) ram G car idle (record car { tach = v }) 0x0C x
+w-rev ram G car idle v sv =
+  both (Wrote (λ x. [ (0x39, 0x0C), (0x28 + x, v) ]) ram G car idle (record car { tach = v }) 0x0C)
+    (λ e. grind_qf only (e, sv)) (λ e. grind_qf only (e, sv))
+
+w-tach : (ram : ℕ → ℕ) (G : Game) (car : Car) (idle : ℕ) (v : ℕ) → v < 256 → (x : ℕ) → x < 2
+  → Wrote (λ x. [ (0x28 + x, v) ]) ram G car idle (record car { tach = v }) idle x
+w-tach ram G car idle v sv =
+  both (Wrote (λ x. [ (0x28 + x, v) ]) ram G car idle (record car { tach = v }) idle)
+    (λ e. grind_qf only (e, sv)) (λ e. grind_qf only (e, sv))
+
+abbrev inp : ℕ → ℕ → ℕ → Input
+inp st sw f = record { stick = st; switches = sw; fire = f }
+
+reseat : (pc : ℕ) (d : Bool) (G : Game) (x nib : ℕ) (car : Car) (idle : ℕ) (c : Cpu) (b : Atari) (car' : Car) (idle' : ℕ)
+  → car ≡ car' → idle ≡ idle' → Seat pc d G x nib car idle c b → Seat pc d G x nib car' idle' c b
+reseat pc d G x nib car idle c b car' idle' same rest seat =
+  subst (λ t. Seat pc d G x nib car' t c b) rest (subst (λ t. Seat pc d G x nib t idle c b) same seat)
+
+-- ---- The clock
+
+dadd-below : (a : ℕ) → a < 256 → dadd a 0x34 0 < 512
+dadd-below a small = grind_qf
+
+carry-bit : (s : ℕ) → s < 512 → (s / 256 < 2) × (eqb (s / 256) 1 ≡ leb 256 s) × (s / 256 % 2 ≡ s / 256)
+carry-bit s small = (omega, grind_qf, omega)
+
+-- The clock is full and the car is switched off, or the clock has run if the countdown is over.
+abbrev Clocked : Game → ℕ → ℕ → Car → ℕ → Cpu → Atari → Type 0
+Clocked G x nib car idle c' b' =
+  (((eqb G.wait 0 && leb 256 (high_sum car)) ≡ true) × Seat 0xF4A4 false G x nib (stopped (clocked car)) idle c' b')
+  ⊎ (((eqb G.wait 0 && leb 256 (high_sum car)) ≡ false)
+    × Seat 0xF367 false G x nib (cond (eqb G.wait 0) (clocked car) car) idle c' b')
+
+clock : (rom : List ℕ) (x : ℕ) → Sweeps rom → x < 2 → (world : ℕ → ℕ) (c : Cpu) (b : Atari) (G : Game) (nib : ℕ)
+  (car : Car) (idle : ℕ) → Seat 0xF344 false G x nib car idle c b → G.wait ≤ 0x9F
+  → Leads rom world c b (Clocked G x nib car idle)
+clock rom x all lt world c b G nib car idle seat wait =
+  let f = facts b.ram G car idle x lt seat.2 in
+  elim (decide (eqb G.wait 0)) [
+    inr off ↦
+      leads-map {Q = Clocked G x nib car idle}
+        (turn rom 13 x (swept rom all 13 x omega lt) omega omega lt world c b G nib car idle G.wait car.low 0 0 car idle
+          seat (omega only wait) (omega only f.9) omega omega (ap not off) tt tt tt (f.3, (f.9, tt))
+          (pure-none b.ram (record (put G x car) { idle = idle }) seat.2) (λ d. (refl, refl)))
+        (λ c' b' r.
+          inr ( ap (λ t. t && leb 256 (high_sum car)) off
+              , subst (λ t. Seat 0xF367 false G x nib t idle c' b')
+                  (sym (skipped (eqb G.wait 0) (clocked car) car off)) r.0 ))
+  | inl on ↦
+      let ls = dadd car.low 0x34 0 in
+      let c14 : Car = record car { low = ls % 256 } in
+      let v2 = ls / 256 in
+      let bit = carry-bit ls (dadd-below car.low (omega only f.9)) in
+      let mof : mid_of car.mid v2 ≡ mid_sum car = ap (λ t. dadd car.mid 0x03 t) bit.2 in
+      let hof : high_of car.mid car.high v2 ≡ high_sum car = ap (λ t. dadd car.high 0 (t / 256)) mof in
+      let full_car : Car = record car { low = ls % 256; mid = 0x99; high = 0x99 } in
+      let run_car : Car = record car { low = ls % 256; mid = mid_sum car % 256; high = high_sum car % 256 } in
+      leads-then {Q = Clocked G x nib car idle}
+        (turn rom 14 x (swept rom all 14 x omega lt) omega omega lt world c b G nib car idle G.wait car.low 0 0 c14 idle
+          seat (omega only wait) (omega only f.9) omega omega on tt tt tt (f.3, (f.9, tt))
+          (w-low b.ram G car idle (ls % 256) omega x lt seat.2) (λ d. (grind_qf, grind_qf)))
+        (λ c1 b1 r1.
+          let f1 = facts b1.ram G c14 idle x lt r1.0.2 in
+          elim (decide (leb 256 (high_sum car))) [
+            inl full ↦
+              leads-map {Q = Clocked G x nib car idle}
+                (turn rom 15 x (swept rom all 15 x omega lt) omega omega lt world c1 b1 G nib c14 idle car.mid car.high
+                  v2 0 (record c14 { mid = 0x99; high = 0x99; off = 1; tach = 0 }) idle r1.0 (omega only f1.8)
+                  (omega only f1.7) bit.0 omega (ap (λ t. leb 256 t) hof ∙ full) tt (r1.2 ∙ sym bit.1) tt
+                  (f1.8, (f1.7, tt)) (w-full b1.ram G c14 idle x lt r1.0.2) (λ d. (grind_qf, grind_qf)))
+                (λ c' b' r.
+                  inl ( ap (λ t. t && leb 256 (high_sum car)) on ∙ full
+                      , subst (λ t. Seat 0xF4A4 false G x nib t idle c' b')
+                          (ap stopped (sym (taken (leb 256 (high_sum car)) full_car run_car full))) r.0 ))
+          | inr short ↦
+              leads-map {Q = Clocked G x nib car idle}
+                (turn rom 16 x (swept rom all 16 x omega lt) omega omega lt world c1 b1 G nib c14 idle car.mid car.high
+                  v2 0 (record c14 { mid = mid_of car.mid v2 % 256; high = high_of car.mid car.high v2 % 256 }) idle r1.0
+                  (omega only f1.8) (omega only f1.7) bit.0 omega (ap (λ t. not (leb 256 t)) hof ∙ ap not short) tt
+                  (r1.2 ∙ sym bit.1) tt (f1.8, (f1.7, tt))
+                  (w-clock b1.ram G c14 idle (mid_of car.mid v2 % 256) (high_of car.mid car.high v2 % 256) omega omega x lt r1.0.2)
+                  (λ d. (grind_qf, grind_qf)))
+                (λ c' b' r.
+                  inr ( ap (λ t. t && leb 256 (high_sum car)) on ∙ short
+                      , subst (λ t. Seat 0xF367 false G x nib t idle c' b')
+                          ( ap (λ m. record c14 { mid = m % 256; high = high_of car.mid car.high v2 % 256 }) mof
+                          ∙ ap (λ h. record c14 { mid = mid_sum car % 256; high = h % 256 }) hof
+                          ∙ sym (skipped (leb 256 (high_sum car)) full_car run_car short)
+                          ∙ sym (taken (eqb G.wait 0) (clocked car) car on) )
+                          r.0 ))
+          ])
+  ]
+
+-- ---- Distance
+
+carry2 : (p s : ℕ) → p < 256 → s < 256
+  → ((p + s) / 256 < 2) × (leb 256 (s + p) ≡ eqb ((p + s) / 256) 1) × ((p + s) / 256 % 2 ≡ (p + s) / 256)
+carry2 p s lp ls = (omega, grind_qf, omega)
+
+-- The car is over the line and switched off, or it has moved.
+abbrev Moved : Game → ℕ → ℕ → Car → ℕ → Cpu → Atari → Type 0
+Moved G x nib car idle c' b' =
+  (((not (eqb car.speed 0) && ltb 0x60 (moved car).far) ≡ true) × Seat 0xF4A4 false G x nib (stopped (moved car)) idle c' b')
+  ⊎ (((not (eqb car.speed 0) && ltb 0x60 (moved car).far) ≡ false) × Seat 0xF3A0 false G x nib (moved car) idle c' b')
+
+move : (rom : List ℕ) (x : ℕ) → Sweeps rom → x < 2 → (world : ℕ → ℕ) (c : Cpu) (b : Atari) (G : Game) (nib : ℕ)
+  (car : Car) (idle : ℕ) → Seat 0xF367 false G x nib car idle c b → Leads rom world c b (Moved G x nib car idle)
+move rom x all lt world c b G nib car idle seat =
+  let f = facts b.ram G car idle x lt seat.2 in
+  let gone : Car = record car { part = (car.part + car.speed) % 256; far = (car.far + (car.part + car.speed) / 256) % 256 } in
+  elim (decide (eqb car.speed 0)) [
+    inl still ↦
+      leads-map {Q = Moved G x nib car idle}
+        (turn rom 17 x (swept rom all 17 x omega lt) omega omega lt world c b G nib car idle car.speed car.part 0 0 car
+          idle seat (omega only f.11) (omega only f.12) omega omega still tt tt tt (f.11, (f.12, tt))
+          (pure-none b.ram (record (put G x car) { idle = idle }) seat.2) (λ d. (refl, refl)))
+        (λ c' b' r.
+          inr ( ap (λ t. not t && ltb 0x60 (moved car).far) still
+              , subst (λ t. Seat 0xF3A0 false G x nib t idle c' b') (sym (taken (eqb car.speed 0) car gone still)) r.0 ))
+  | inr going ↦
+      let carry = (car.part + car.speed) / 256 in
+      let bit = carry2 car.part car.speed (omega only f.12) (omega only f.11) in
+      let c18 : Car = record car { part = (car.speed + car.part) % 256 } in
+      let far = (car.far + carry % 2) % 256 in
+      let same : record c18 { far = far } ≡ moved car = grind_qf only (going, bit.2) in
+      leads-then {Q = Moved G x nib car idle}
+        (turn rom 18 x (swept rom all 18 x omega lt) omega omega lt world c b G nib car idle car.speed car.part 0 0 c18
+          idle seat (omega only f.11) (omega only f.12) omega omega (ap not going) tt tt tt (f.11, (f.12, tt))
+          (w-part b.ram G car idle ((car.speed + car.part) % 256) omega x lt seat.2) (λ d. (grind_qf, grind_qf)))
+        (λ c1 b1 r1.
+          let f1 = facts b1.ram G c18 idle x lt r1.0.2 in
+          elim (decide (ltb 0x60 far)) [
+            inl over ↦
+              leads-map {Q = Moved G x nib car idle}
+                (turn rom 19 x (swept rom all 19 x omega lt) omega omega lt world c1 b1 G nib c18 idle carry car.far 0 0
+                  (record c18 { far = far; off = 1; tach = 0 }) idle r1.0 bit.0 (omega only f1.10) omega omega over tt
+                  (r1.2 ∙ bit.1) tt (f1.10, tt) (w-faroff b1.ram G c18 idle far omega x lt r1.0.2)
+                  (λ d. (grind_qf, grind_qf)))
+                (λ c' b' r.
+                  inl ( subst (λ t. (not (eqb car.speed 0) && ltb 0x60 t) ≡ true) (ap (λ t. t.far) same)
+                          (ap (λ t. not t && ltb 0x60 far) going ∙ over)
+                      , subst (λ t. Seat 0xF4A4 false G x nib t idle c' b') (ap stopped same) r.0 ))
+          | inr short ↦
+              leads-map {Q = Moved G x nib car idle}
+                (turn rom 20 x (swept rom all 20 x omega lt) omega omega lt world c1 b1 G nib c18 idle carry car.far 0 0
+                  (record c18 { far = far }) idle r1.0 bit.0 (omega only f1.10) omega omega (ap not short) tt
+                  (r1.2 ∙ bit.1) tt (f1.10, tt) (w-far b1.ram G c18 idle far omega x lt r1.0.2) (λ d. (grind_qf, grind_qf)))
+                (λ c' b' r.
+                  inr ( subst (λ t. (not (eqb car.speed 0) && ltb 0x60 t) ≡ false) (ap (λ t. t.far) same)
+                          (ap (λ t. not t && ltb 0x60 far) going ∙ short)
+                      , subst (λ t. Seat 0xF3A0 false G x nib t idle c' b') same r.0 ))
+          ])
+  ]
+
+-- ---- Before the engine: is the car still in the race?
+
+abbrev Ahead : Game → ℕ → ℕ → Car → ℕ → Cpu → Atari → Type 0
+Ahead G x nib car idle c' b' =
+  ((stops G.wait car ≡ true) × Seat 0xF4A4 false G x nib (stopped (before G.wait car)) idle c' b')
+  ⊎ ((stops G.wait car ≡ false) × Seat 0xF3A0 false G x nib (before G.wait car) idle c' b')
+
+ahead : (rom : List ℕ) (x : ℕ) → Sweeps rom → x < 2 → (world : ℕ → ℕ) (c : Cpu) (b : Atari) (G : Game) (nib : ℕ)
+  (car : Car) (idle : ℕ) → Seat 0xF330 false G x nib car idle c b → idle < 128 → G.wait ≤ 0x9F
+  → Leads rom world c b (Ahead G x nib car idle)
+ahead rom x all lt world c b G nib car idle seat awake wait =
+  let f = facts b.ram G car idle x lt seat.2 in
+  elim (decide (eqb car.off 0)) [
+    inr off ↦
+      let halts : stops G.wait car ≡ true = grind_qf only off in
+      let same : car ≡ before G.wait car = grind_qf only off in
+      leads-map {Q = Ahead G x nib car idle}
+        (turn rom 11 x (swept rom all 11 x omega lt) omega omega lt world c b G nib car idle idle car.off 0 0
+          (record car { off = 1; tach = 0 }) idle seat (omega only awake) (omega only f.16) omega omega
+          (grind_qf only (awake, off)) tt tt tt (f.4, (f.16, tt)) (w-off b.ram G car idle x lt seat.2)
+          (λ d. (grind_qf, grind_qf)))
+        (λ c' b' r. inl (halts, subst (λ t. Seat 0xF4A4 false G x nib t idle c' b') (ap stopped same) r.0))
+  | inl on ↦
+      leads-then {Q = Ahead G x nib car idle}
+        (turn rom 12 x (swept rom all 12 x omega lt) omega omega lt world c b G nib car idle idle car.off 0 0 car idle
+          seat (omega only awake) (omega only f.16) omega omega (grind_qf only (awake, on)) tt tt tt (f.4, (f.16, tt))
+          (pure-none b.ram (record (put G x car) { idle = idle }) seat.2) (λ d. (refl, refl)))
+        (λ c1 b1 r1.
+          leads-or {Q = Ahead G x nib car idle} (clock rom x all lt world c1 b1 G nib car idle r1.0 wait)
+            (λ c' b' full.
+              let halts : stops G.wait car ≡ true = grind_qf only (on, full.0) in
+              let same : clocked car ≡ before G.wait car = grind_qf only (on, full.0) in
+              inl (halts, subst (λ t. Seat 0xF4A4 false G x nib t idle c' b') (ap stopped same) full.1))
+            (λ c2 b2 run.
+              let ran = cond (eqb G.wait 0) (clocked car) car in
+              let same : moved ran ≡ before G.wait car = grind_qf only (on, run.0) in
+              leads-map {Q = Ahead G x nib car idle} (move rom x all lt world c2 b2 G nib ran idle run.1)
+                (λ c' b' m.
+                  elim m [
+                    inl over ↦
+                      let halts : stops G.wait car ≡ true = grind_qf only (on, run.0, over.0) in
+                      inl (halts, subst (λ t. Seat 0xF4A4 false G x nib t idle c' b') (ap stopped same) over.1)
+                  | inr short ↦
+                      let goes : stops G.wait car ≡ false = grind_qf only (on, run.0, short.0) in
+                      inr (goes, subst (λ t. Seat 0xF3A0 false G x nib t idle c' b') same short.1)
+                  ])))
+  ]
+
+-- ---- The tachometer
+
+-- The button is read as the sign flag.
+flag : (n : Bool) → n ≡ eqb (cond n 1 0) 1
+flag true = refl
+flag false = refl
+
+gas-flag : (n r : Bool) → (eqb (cond n 1 0) 0 && r) ≡ (ltb (cond n 128 0 % 256) 128 && r)
+gas-flag true r = refl
+gas-flag false r = refl
+
+abbrev Revved : ℕ → ℕ → Game → ℕ → ℕ → Car → ℕ → Cpu → Atari → Type 0
+Revved st sw G x nib car idle c' b' =
+  (f : ℕ)
+  × Seat 0xF401 false G x nib (revved G.count (inp st sw f) car)
+      (cond (beat G.count car && gas G.count (inp st sw f) car) 0x0C idle) c' b'
+  × (c'.y ≡ pull car)
+
+rev : (rom : List ℕ) (x : ℕ) → Sweeps rom → x < 2 → (st sw : ℕ) (world : ℕ → ℕ) (c : Cpu) (b : Atari) (G : Game)
+  (nib : ℕ) (car : Car) (idle : ℕ) → Seat 0xF3A0 false G x nib car idle c b → eqb car.blown 0 ≡ true
+  → car.gear % 128 ≤ 4 → car.tach ≤ 31 → Leads rom world c b (Revved st sw G x nib car idle)
+rev rom x all lt st sw world c b G nib car idle seat whole gear low =
+  let f = facts b.ram G car idle x lt seat.2 in
+  let y = pull car in
+  let small : y ≤ 4 = pull-small car gear (omega only f.14) in
+  elim (decide (beat G.count car)) [
+    inr rest ↦
+      leads-map {Q = Revved st sw G x nib car idle}
+        (turn rom 23 x (swept rom all 23 x omega lt) omega omega lt world c b G nib car idle car.blown G.count car.gear 0
+          car idle seat (omega only f.15) (omega only f.1) (omega only (gear, f.14)) omega
+          (grind_qf only (whole, gear, rest)) tt tt tt (f.15, (f.1, (f.14, tt)))
+          (pure-none b.ram (record (put G x car) { idle = idle }) seat.2) (λ d. (refl, refl)))
+        (λ c' b' r.
+          ( 0
+          , reseat 0xF401 false G x nib car idle c' b' (revved G.count (inp st sw 0) car)
+              (cond (beat G.count car && gas G.count (inp st sw 0) car) 0x0C idle) (grind_qf only rest)
+              (grind_qf only rest) r.0
+          , r.1 ))
+  | inl beats ↦
+      leads-then {Q = Revved st sw G x nib car idle}
+        (turn rom 22 x (swept rom all 22 x omega lt) omega omega lt world c b G nib car idle car.blown G.count car.gear 0
+          car idle seat (omega only f.15) (omega only f.1) (omega only (gear, f.14)) omega
+          (grind_qf only (whole, gear, beats)) tt tt tt (f.15, (f.1, (f.14, tt)))
+          (pure-none b.ram (record (put G x car) { idle = idle }) seat.2) (λ d. (refl, refl)))
+        (λ c1 b1 r1.
+          let f1 = facts b1.ram G car idle x lt r1.0.2 in
+          let n = c1.negative in
+          let v0 : ℕ = cond n 1 0 in
+          let fire : ℕ = cond n 128 0 in
+          let i = inp st sw fire in
+          let bit : v0 < 2 = grind_qf in
+          let gases : gas_of v0 car.scrape G.count ≡ gas G.count i car =
+            gas-flag n (eqb car.scrape 0 || eqb (G.count / 2 % 2) 1) in
+          elim (decide (gas_of v0 car.scrape G.count)) [
+            inl on ↦
+              let gason : gas G.count i car ≡ true = sym gases ∙ on in
+              leads-then {Q = Revved st sw G x nib car idle}
+                (turn rom 24 x (swept rom all 24 x omega lt) omega omega lt world c1 b1 G nib car idle v0 y car.scrape
+                  G.count car idle r1.0 bit (omega only small) (omega only f1.13) (omega only f1.1) on r1.1 tt (flag n)
+                  (f1.13, (f1.1, tt)) (pure-none b1.ram (record (put G x car) { idle = idle }) r1.0.2)
+                  (λ d. (refl, refl)))
+                (λ c2 b2 r2.
+                  let f2 = facts b2.ram G car idle x lt r2.0.2 in
+                  elim (decide (leb 32 (car.tach + rate y))) [
+                    inl blows ↦
+                      leads-map {Q = Revved st sw G x nib car idle}
+                        (turn rom 26 x (swept rom all 26 x omega lt) omega omega lt world c2 b2 G nib car idle car.tach y
+                          0 0 (record car { tach = 0; out = 1; lane = 4; blown = 0x1A }) 0x0C r2.0 (omega only low)
+                          (omega only small) omega omega blows r2.1 tt tt (f2.5, tt)
+                          (w-blow b2.ram G car idle x lt r2.0.2) (λ d. (grind_qf, grind_qf)))
+                        (λ c' b' r.
+                          ( fire
+                          , reseat 0xF401 false G x nib (record car { tach = 0; out = 1; lane = 4; blown = 0x1A }) 0x0C c'
+                              b' (revved G.count i car) (cond (beat G.count car && gas G.count i car) 0x0C idle)
+                              (grind_qf only (beats, gason, blows, low, small)) (grind_qf only (beats, gason)) r.0
+                          , r.1 ))
+                  | inr holds ↦
+                      leads-map {Q = Revved st sw G x nib car idle}
+                        (turn rom 27 x (swept rom all 27 x omega lt) omega omega lt world c2 b2 G nib car idle car.tach y
+                          0 0 (record car { tach = (car.tach + rate y) % 256 }) 0x0C r2.0 (omega only low)
+                          (omega only small) omega omega (ap not holds) r2.1 tt tt (f2.5, tt)
+                          (w-rev b2.ram G car idle ((car.tach + rate y) % 256) omega x lt r2.0.2)
+                          (λ d. (grind_qf, grind_qf)))
+                        (λ c' b' r.
+                          ( fire
+                          , reseat 0xF401 false G x nib (record car { tach = (car.tach + rate y) % 256 }) 0x0C c' b'
+                              (revved G.count i car) (cond (beat G.count car && gas G.count i car) 0x0C idle)
+                              (grind_qf only (beats, gason, holds, low, small)) (grind_qf only (beats, gason)) r.0
+                          , r.1 ))
+                  ])
+          | inr off ↦
+              let gasoff : gas G.count i car ≡ false = sym gases ∙ off in
+              let less : ℕ = cond (ltb car.tach (rate y)) 0 (car.tach - rate y) in
+              let byte : less < 256 = grind_qf only low in
+              leads-then {Q = Revved st sw G x nib car idle}
+                (turn rom 25 x (swept rom all 25 x omega lt) omega omega lt world c1 b1 G nib car idle v0 y car.scrape
+                  G.count car idle r1.0 bit (omega only small) (omega only f1.13) (omega only f1.1) (ap not off) r1.1 tt
+                  (flag n) (f1.13, (f1.1, tt)) (pure-none b1.ram (record (put G x car) { idle = idle }) r1.0.2)
+                  (λ d. (refl, refl)))
+                (λ c2 b2 r2.
+                  let f2 = facts b2.ram G car idle x lt r2.0.2 in
+                  leads-map {Q = Revved st sw G x nib car idle}
+                    (turn rom 28 x (swept rom all 28 x omega lt) omega omega lt world c2 b2 G nib car idle car.tach y 0 0
+                      (record car { tach = less }) idle r2.0 (omega only low) (omega only small) omega omega refl r2.1 tt
+                      tt (f2.5, tt) (w-tach b2.ram G car idle less byte x lt r2.0.2) (λ d. (grind_qf, grind_qf)))
+                    (λ c' b' r.
+                      ( fire
+                      , reseat 0xF401 false G x nib (record car { tach = less }) idle c' b' (revved G.count i car)
+                          (cond (beat G.count car && gas G.count i car) 0x0C idle)
+                          (grind_qf only (beats, gasoff, low, small)) (grind_qf only (beats, gasoff)) r.0
+                      , r.1 )))
+          ])
+  ]
+
+-- ---- The engine
+
+abbrev Engined : ℕ → ℕ → Game → ℕ → ℕ → Car → ℕ → Cpu → Atari → Type 0
+Engined st sw G x nib car idle c' b' =
+  (f : ℕ)
+  × Seat 0xF43B false G x nib (engine G.count (inp st sw f) car)
+      (cond (eqb car.blown 0 && (beat G.count car && gas G.count (inp st sw f) car)) 0x0C idle) c' b'
+
+power : (rom : List ℕ) (x : ℕ) → Sweeps rom → x < 2 → (st sw : ℕ) (world : ℕ → ℕ) (c : Cpu) (b : Atari) (G : Game)
+  (nib : ℕ) (car : Car) (idle : ℕ) → Seat 0xF3A0 false G x nib car idle c b → car.gear % 128 ≤ 4 → car.tach ≤ 31
+  → Leads rom world c b (Engined st sw G x nib car idle)
+power rom x all lt st sw world c b G nib car idle seat gear low =
+  let f = facts b.ram G car idle x lt seat.2 in
+  elim (decide (eqb car.blown 0)) [
+    inr blown ↦
+      leads-map {Q = Engined st sw G x nib car idle}
+        (turn rom 21 x (swept rom all 21 x omega lt) omega omega lt world c b G nib car idle car.blown G.count car.gear 0
+          car idle seat (omega only f.15) (omega only f.1) (omega only (gear, f.14)) omega (ap not blown) tt tt tt
+          (f.15, (f.1, (f.14, tt))) (pure-none b.ram (record (put G x car) { idle = idle }) seat.2)
+          (λ d. (refl, refl)))
+        (λ c' b' r.
+          ( 0
+          , reseat 0xF43B false G x nib car idle c' b' (engine G.count (inp st sw 0) car)
+              (cond (eqb car.blown 0 && (beat G.count car && gas G.count (inp st sw 0) car)) 0x0C idle)
+              (sym (skipped (eqb car.blown 0) (pulled (pull car) (revved G.count (inp st sw 0) car)) car blown))
+              (sym (ap (λ t. cond (t && (beat G.count car && gas G.count (inp st sw 0) car)) 0x0C idle) blown))
+              r.0 ))
+  | inl whole ↦
+      leads-then {Q = Engined st sw G x nib car idle}
+        (rev rom x all lt st sw world c b G nib car idle seat whole gear low)
+        (λ c1 b1 r1.
+          let i = inp st sw r1.0 in
+          let d = revved G.count i car in
+          let idle1 = cond (beat G.count car && gas G.count i car) 0x0C idle in
+          leads-map {Q = Engined st sw G x nib car idle}
+            (tug rom x all lt world c1 b1 G nib d idle1 (pull car) r1.1 r1.2 (pull-small car gear (omega only f.14))
+              (revved-tidy G.count i car low))
+            (λ c' b' r.
+              ( r1.0
+              , reseat 0xF43B false G x nib (pulled (pull car) d) idle1 c' b' (engine G.count i car)
+                  (cond (eqb car.blown 0 && (beat G.count car && gas G.count i car)) 0x0C idle)
+                  (sym (taken (eqb car.blown 0) (pulled (pull car) d) car whole))
+                  (sym (ap (λ t. cond (t && (beat G.count car && gas G.count i car)) 0x0C idle) whole))
+                  r )))
+  ]
+
+-- ---- One car's turn
+
+before-scrape : (w : ℕ) (c : Car) → (before w c).scrape ≡ c.scrape
+before-scrape w c = grind_qf
+
+wake-same : (count : ℕ) (i : Input) (a c : Car) → a.blown ≡ c.blown → a.gear ≡ c.gear → a.scrape ≡ c.scrape
+  → (eqb a.blown 0 && (beat count a && gas count i a)) ≡ (eqb c.blown 0 && (beat count c && gas count i c))
+wake-same count i a c blown gear scrape = grind_qf only (blown, gear, scrape)
+
+tie-same : (a c : Car) → a.gear ≡ c.gear → a.shift ≡ c.shift → c.shift ≡ cond (leb 128 c.gear) 0 4
+  → a.shift ≡ cond (leb 128 a.gear) 0 4
+tie-same a c gear shift tie = grind_qf only (gear, shift, tie)
+
+abbrev Driven : ℕ → ℕ → Game → ℕ → ℕ → Car → ℕ → Cpu → Atari → Type 0
+Driven st sw G x nib car idle c' b' =
+  (f : ℕ)
+  × Seat 0xF4A4 false G x nib (driven G (inp st sw f) nib car) (cond (woken G (inp st sw f) car) 0x0C idle) c' b'
+
+drive : (rom : List ℕ) (x : ℕ) → Sweeps rom → x < 2 → (st sw : ℕ) (world : ℕ → ℕ) (c : Cpu) (b : Atari) (G : Game)
+  (nib : ℕ) (car : Car) (idle : ℕ) → Seat 0xF330 false G x nib car idle c b → idle < 128 → G.wait ≤ 0x9F → G.game ≤ 1
+  → nib < 16 → TidyCar car → Leads rom world c b (Driven st sw G x nib car idle)
+drive rom x all lt st sw world c b G nib car idle seat awake wait game small tidy =
+  let bc = before G.wait car in
+  let rest = before-rest G.wait car in
+  leads-or {Q = Driven st sw G x nib car idle} (ahead rom x all lt world c b G nib car idle seat awake wait)
+    (λ c' b' stop.
+      let i = inp st sw 0 in
+      ( 0
+      , reseat 0xF4A4 false G x nib (stopped bc) idle c' b' (driven G i nib car) (cond (woken G i car) 0x0C idle)
+          (sym (taken (stops G.wait car) (stopped bc)
+            (steered G.game G.count G.chance nib (shifted G.wait nib (engine G.count i bc))) stop.0))
+          (sym (ap (λ t. cond (not t && (eqb car.blown 0 && (beat G.count car && gas G.count i car))) 0x0C idle) stop.0))
+          stop.1 ))
+    (λ c1 b1 go.
+      let on : car.off ≡ 0 =
+        goes-on car.off (eqb G.wait 0 && leb 256 (high_sum car)) (not (eqb car.speed 0) && ltb 0x60 bc.far) go.0 in
+      let t = tidy.1 on in
+      let gear1 : bc.gear % 128 ≤ 4 = omega only (rest.1, t.0) in
+      let low1 : bc.tach ≤ 31 = omega only (rest.0, tidy.0) in
+      leads-then {Q = Driven st sw G x nib car idle} (power rom x all lt st sw world c1 b1 G nib bc idle go.1 gear1 low1)
+        (λ c2 b2 r2.
+          let i = inp st sw r2.0 in
+          let e = engine G.count i bc in
+          let idle2 = cond (eqb bc.blown 0 && (beat G.count bc && gas G.count i bc)) 0x0C idle in
+          let er = engine-rest G.count i bc in
+          leads-then {Q = Driven st sw G x nib car idle}
+            (shift rom x all lt world c2 b2 G nib e idle2 r2.1 small wait (omega only (er.0, gear1))
+              (tie-same e car (er.0 ∙ rest.1) (er.1 ∙ rest.3) t.1))
+            (λ c3 b3 r3.
+              leads-map {Q = Driven st sw G x nib car idle}
+                (steer rom x all lt world c3 b3 G nib (shifted G.wait nib e) idle2 r3 game small)
+                (λ c' b' r.
+                  ( r2.0
+                  , reseat 0xF4A4 false G x nib (steered G.game G.count G.chance nib (shifted G.wait nib e)) idle2 c' b'
+                      (driven G i nib car) (cond (woken G i car) 0x0C idle)
+                      (sym (skipped (stops G.wait car) (stopped bc)
+                        (steered G.game G.count G.chance nib (shifted G.wait nib e)) go.0))
+                      ( ap (λ t. cond t 0x0C idle)
+                          (wake-same G.count i bc car rest.4 rest.1 (before-scrape G.wait car))
+                      ∙ sym (ap (λ t. cond (not t && (eqb car.blown 0 && (beat G.count car && gas G.count i car))) 0x0C
+                          idle) go.0) )
+                      r )))))
+
+-- ---- Before the turn: the game's bytes, with the player whose turn it is in $8F
+
+abbrev Spot : ℕ → Game → ℕ → Cpu → Atari → Type 0
+Spot pc g x c b = Here pc false c b × (view b.ram ≡ g) × (b.ram 0x0F % 256 ≡ x)
+
+-- One block before the turn.
+pre : (rom : List ℕ) (k x : ℕ) → Swept rom k x → 1 ≤ k → k ≤ 9 → x < 2 → (world : ℕ → ℕ) (c : Cpu) (b : Atari)
+  (g : Game) (v0 v1 v2 v3 : ℕ) (after : Game) → Spot (entry k) g x c b
+  → v0 < (bounds k).0 → v1 < (bounds k).1 → v2 < (bounds k).2 → v3 < (bounds k).3 → valid k x v0 v1 v2 v3 ≡ true
+  → Fits (in_a k v0) c.a → Fits (in_x k x) c.x → Fed (cells k x v0 v1 v2 v3) b.ram
+  → view (λ j. over (rams k x v0 v1 v2 v3) j (b.ram j % 256)) ≡ after
+  → ((d : ℕ) → over (rams k x v0 v1 v2 v3) 0x0F d ≡ d)
+  → Leads rom world c b (λ c' b'. Spot (exit k) after x c' b' × Fits (out_x k x v0) c'.x
+      × (b'.ram (0x2D + x) % 256 ≡ over (rams k x v0 v1 v2 v3) (0x2D + x) (b.ram (0x2D + x) % 256)))
+pre rom k x swept lo hi lt world c b g v0 v1 v2 v3 after spot lt0 lt1 lt2 lt3 ok fa fx fed pure keeps =
+  let dec : (eqb k 15 || eqb k 16) ≡ false = grind_qf only hi in
+  let iny : in_y k v0 v1 ≡ None = grind_qf only hi in
+  let inc : in_c k v0 v2 ≡ None = grind_qf only hi in
+  let inn : in_n k v0 ≡ None = grind_qf only hi in
+  let out : eqb k 14 ≡ false = grind_qf only hi in
+  let care : cared (0x2D + x) ≡ true = both (λ i. cared (0x2D + i) ≡ true) refl refl x lt in
+  leads-map {P = Ended k x v0 v1 v2 v3 b.ram}
+    {Q = λ c' b'. Spot (exit k) after x c' b' × Fits (out_x k x v0) c'.x
+      × (b'.ram (0x2D + x) % 256 ≡ over (rams k x v0 v1 v2 v3) (0x2D + x) (b.ram (0x2D + x) % 256))}
+    (step rom k x swept world c b v0 v1 v2 v3 lt0 lt1 lt2 lt3 ok spot.0.0 spot.0.1 (spot.0.2 ∙ sym dec) spot.0.3 fa fx
+      (subst (λ o. Fits o c.y) (sym iny) tt) (subst (λ o. Fits o c.carry) (sym inc) tt)
+      (subst (λ o. Fits o c.negative) (sym inn) tt) fed)
+    (λ c' b' e.
+      ( ( (e.0, e.1, e.2 ∙ out, e.3)
+        , view-over b.ram b'.ram (rams k x v0 v1 v2 v3) e.7 ∙ pure
+        , e.7 0x0F omega refl ∙ (keeps (b.ram 0x0F % 256) ∙ spot.2) )
+      , e.4
+      , e.7 (0x2D + x) (omega only lt) care ))
+
+-- A block that leaves both halves of the sticks' byte alone leaves x's.
+keep : (ws : List (ℕ × ℕ)) (x d : ℕ) → x < 2 → over ws 0x2D d ≡ d → over ws 0x2E d ≡ d → over ws (0x2D + x) d ≡ d
+keep ws x d lt one two = both (λ i. over ws (0x2D + i) d ≡ d) one two x lt
+
+-- ---- Reset
+
+p7 : (ram : ℕ → ℕ) (g : Game) → view ram ≡ g → view (λ j. over (rams 7 0 0 0 0 0) j (ram j % 256)) ≡ reset g
+p7 ram g e = grind_qf only e
+
+resetting : (rom : List ℕ) (x : ℕ) → Sweeps rom → x < 2 → (world : ℕ → ℕ) (c : Cpu) (b : Atari) (g : Game)
+  → Spot 0xF2E9 g x c b → eqb g.chance 0 ≡ false → Leads rom world c b (Ends (reset g))
+resetting rom x all lt world c b g spot some =
+  let chance : b.ram 0x02 % 256 ≡ g.chance = ap (λ t. t.chance) spot.1 in
+  leads-map {Q = Ends (reset g)}
+    (pre rom 7 x (swept rom all 7 x omega lt) omega omega lt world c b g g.chance 0 0 0 (reset g) spot
+      (omega only chance) omega omega omega (ap not some) tt tt (chance, tt) (p7 b.ram g spot.1) (λ d. refl))
+    (λ c' b' r.
+      ((r.0.0.0, r.0.0.1, r.0.0.2, r.0.0.3.0, r.0.0.3.1, r.0.0.3.2, omega only (r.0.2, lt)), r.0.1))
+
+-- ---- Select
+
+p5 : (ram : ℕ → ℕ) (g : Game) → view ram ≡ g → view (λ j. over (rams 5 0 0 0 g.game 0) j (ram j % 256)) ≡ next_game g
+p5 ram g e = grind_qf only e
+
+w-hold : (ram : ℕ → ℕ) (g : Game) (v : ℕ) → v < 256 → view ram ≡ g
+  → view (λ j. over [ (0x30, v) ] j (ram j % 256)) ≡ record g { hold = v }
+w-hold ram g v small e = grind_qf only (e, small)
+
+selects : (rom : List ℕ) (x : ℕ) → Sweeps rom → x < 2 → (st : ℕ) (world : ℕ → ℕ) (c : Cpu) (b : Atari) (g : Game)
+  (nib : ℕ) → Spot 0xF2E6 g x c b → b.ram (0x2D + x) % 256 ≡ nib → g.game ≤ 1 → eqb (c.a % 2) 0 ≡ false
+  → Leads rom world c b (λ c' b'. Spot 0xF31E (selected g (inp st c.a 0)) x c' b' × (b'.ram (0x2D + x) % 256 ≡ nib))
+selects rom x all lt st world c b g nib spot nibf game w1 =
+  let sw = c.a in
+  let i = inp st sw 0 in
+  let h = g.hold in
+  let hold : b.ram 0x30 % 256 ≡ h = ap (λ t. t.hold) spot.1 in
+  let gm : b.ram 0x00 % 256 ≡ g.game = ap (λ t. t.game) spot.1 in
+  let byte : sw < 256 = spot.0.3.0 in
+  let hb : h < 256 = omega only hold in
+  let d = b.ram (0x2D + x) % 256 in
+  elim (decide (eqb (sw / 2 % 2) 1)) [
+    inl up ↦
+      let same : record g { hold = 0 } ≡ selected g i = grind_qf only up in
+      leads-map {Q = λ c' b'. Spot 0xF31E (selected g i) x c' b' × (b'.ram (0x2D + x) % 256 ≡ nib)}
+        (pre rom 4 x (swept rom all 4 x omega lt) omega omega lt world c b g sw h g.game 0 (selected g i) spot byte hb
+          (omega only game) omega (grind_qf only (w1, up)) refl tt (hold, (gm, tt))
+          (w-hold b.ram g 0 omega spot.1 ∙ same) (λ d. refl))
+        (λ c' b' r. (r.0, r.2 ∙ (keep (rams 4 x sw h g.game 0) x d lt refl refl ∙ nibf)))
+  | inr down ↦
+      elim (decide (eqb h 0 || ltb 128 h)) [
+        inl again ↦
+          let same : next_game g ≡ selected g i = grind_qf only (down, again, hb) in
+          leads-map {Q = λ c' b'. Spot 0xF31E (selected g i) x c' b' × (b'.ram (0x2D + x) % 256 ≡ nib)}
+            (pre rom 5 x (swept rom all 5 x omega lt) omega omega lt world c b g sw h g.game 0 (selected g i) spot byte
+              hb (omega only game) omega (grind_qf only (w1, down, again)) refl tt (hold, (gm, tt))
+              (p5 b.ram g spot.1 ∙ same) (λ d. refl))
+            (λ c' b' r. (r.0, r.2 ∙ (keep (rams 5 x sw h g.game 0) x d lt refl refl ∙ nibf)))
+      | inr wait ↦
+          let less : ℕ = cond (eqb h 0) 0 (h - 1) in
+          let small : less < 256 = grind_qf only hb in
+          let same : record g { hold = less } ≡ selected g i = grind_qf only (down, wait, hb) in
+          leads-map {Q = λ c' b'. Spot 0xF31E (selected g i) x c' b' × (b'.ram (0x2D + x) % 256 ≡ nib)}
+            (pre rom 6 x (swept rom all 6 x omega lt) omega omega lt world c b g sw h g.game 0 (selected g i) spot byte
+              hb (omega only game) omega (grind_qf only (w1, down, wait)) refl tt (hold, (gm, tt))
+              (w-hold b.ram g less small spot.1 ∙ same) (λ d. refl))
+            (λ c' b' r. (r.0, r.2 ∙ (keep (rams 6 x sw h g.game 0) x d lt refl refl ∙ nibf)))
+      ]
+  ]
+
+-- ---- The countdown
+
+p8 : (ram : ℕ → ℕ) (g : Game) → view ram ≡ g → eqb g.wait 1 ≡ true
+  → view (λ j. over (rams 8 0 0 0 0 0) j (ram j % 256)) ≡ counted g
+p8 ram g e one = grind_qf only (e, one)
+
+p9 : (ram : ℕ → ℕ) (g : Game) → view ram ≡ g → eqb g.wait 1 ≡ false
+  → view (λ j. over (rams 9 0 g.wait 0 0 0) j (ram j % 256)) ≡ counted g
+p9 ram g e more = grind_qf only (e, more)
+
+counts : (rom : List ℕ) (x : ℕ) → Sweeps rom → x < 2 → (world : ℕ → ℕ) (c : Cpu) (b : Atari) (g : Game) (nib : ℕ)
+  → Spot 0xF31E g x c b → b.ram (0x2D + x) % 256 ≡ nib → g.wait ≤ 0x9F
+  → Leads rom world c b (λ c' b'. Spot 0xF330 (counted g) x c' b' × (c'.x ≡ x) × (b'.ram (0x2D + x) % 256 ≡ nib))
+counts rom x all lt world c b g nib spot nibf small =
+  let wait : b.ram 0x0D % 256 ≡ g.wait = ap (λ t. t.wait) spot.1 in
+  let d = b.ram (0x2D + x) % 256 in
+  elim (decide (eqb g.wait 1)) [
+    inl one ↦
+      leads-map {Q = λ c' b'. Spot 0xF330 (counted g) x c' b' × (c'.x ≡ x) × (b'.ram (0x2D + x) % 256 ≡ nib)}
+        (pre rom 8 x (swept rom all 8 x omega lt) omega omega lt world c b g g.wait 0 0 0 (counted g) spot
+          (omega only small) omega omega omega one tt tt (wait, (spot.2, tt)) (p8 b.ram g spot.1 one) (λ d. refl))
+        (λ c' b' r. (r.0, r.1, r.2 ∙ (keep (rams 8 x g.wait 0 0 0) x d lt refl refl ∙ nibf)))
+  | inr more ↦
+      leads-map {Q = λ c' b'. Spot 0xF330 (counted g) x c' b' × (c'.x ≡ x) × (b'.ram (0x2D + x) % 256 ≡ nib)}
+        (pre rom 9 x (swept rom all 9 x omega lt) omega omega lt world c b g g.wait 0 0 0 (counted g) spot
+          (omega only small) omega omega omega (ap not more) tt tt (wait, (spot.2, tt)) (p9 b.ram g spot.1 more)
+          (λ d. refl))
+        (λ c' b' r. (r.0, r.1, r.2 ∙ (keep (rams 9 x g.wait 0 0 0) x d lt refl refl ∙ nibf)))
+  ]
+
+-- ---- The turn, and back to the top
+
+-- What the turn needs of the game: Reset, Select and the countdown keep it.
+abbrev Neat : Game → Type 0
+Neat G = (G.game ≤ 1) × (G.wait ≤ 0x9F) × TidyCar G.one × TidyCar G.two
+
+neat : (g : Game) (i : Input) → Tidy g → Neat (counted (selected (ticked g) i))
+neat g i t =
+  let one : TidyCar g.one = t.3 in
+  let two : TidyCar g.two = t.4 in
+  ( grind_qf only t.0
+  , grind_qf only t.1
+  , ( grind_qf only one.0
+    , λ on.
+        let was : g.one.off ≡ 0 = grind_qf only on in
+        let k = one.1 was in
+        (grind_qf only (on, k.0), grind_qf only (on, k.1)) )
+  , ( grind_qf only two.0
+    , λ on.
+        let was : g.two.off ≡ 0 = grind_qf only on in
+        let k = two.1 was in
+        (grind_qf only (on, k.0), grind_qf only (on, k.1)) ) )
+
+seated : (G : Game) (x : ℕ) → x < 2 → G ≡ record (put G x (mine G x)) { idle = G.idle }
+seated G = both (λ k. G ≡ record (put G k (mine G k)) { idle = G.idle }) refl refl
+
+-- The game after an awake turn.
+abbrev turned : Game → Input → ℕ → Game
+turned g i x =
+  record (put g x (driven g i (stick i x) (mine g x))) {
+    idle = cond (woken g i (mine g x)) 0x0C g.idle;
+    chance = shuffled g.chance;
+  }
+
+abbrev Played : ℕ → ℕ → Game → ℕ → Cpu → Atari → Type 0
+Played st sw G x c' b' = At c' b' × ((f : ℕ) × (view b'.ram ≡ played G (inp st sw f) x))
+
+finish : (rom : List ℕ) (x : ℕ) → Sweeps rom → x < 2 → (st sw : ℕ) (world : ℕ → ℕ) (c : Cpu) (b : Atari) (G : Game)
+  → Spot 0xF330 G x c b → c.x ≡ x → b.ram (0x2D + x) % 256 ≡ cond (eqb x 0) (st / 16 % 16) (st % 16) → Neat G
+  → Leads rom world c b (Played st sw G x)
+finish rom x all lt st sw world c b G spot cx nibf neat =
+  let nib : ℕ = cond (eqb x 0) (st / 16 % 16) (st % 16) in
+  let small : nib < 16 = grind_qf in
+  let car = mine G x in
+  let seat : Seat 0xF330 false G x nib car G.idle c b = (spot.0, cx, spot.1 ∙ seated G x lt, nibf, spot.2) in
+  let f0 = facts b.ram G car G.idle x lt seat.2 in
+  let rested : Game = record G { chance = shuffled G.chance } in
+  elim (decide (leb 128 G.idle)) [
+    inl asleep ↦
+      let i = inp st sw 0 in
+      leads-then {Q = Played st sw G x}
+        (turn rom 10 x (swept rom all 10 x omega lt) omega omega lt world c b G nib car G.idle G.idle car.off 0 0 car
+          G.idle seat (omega only f0.4) (omega only f0.16) omega omega asleep tt tt tt (f0.4, (f0.16, tt))
+          (pure-none b.ram (record (put G x car) { idle = G.idle }) seat.2) (λ d. (refl, refl)))
+        (λ c1 b1 r1.
+          leads-map {Q = Played st sw G x} (tail rom x (swept rom all 39 x omega lt) lt world c1 b1 G nib car G.idle r1.0)
+            (λ c' b' r.
+              ( r.0
+              , ( 0
+                , r.1
+                  ∙ ap (λ t. record t { chance = shuffled G.chance }) (sym (seated G x lt))
+                  ∙ sym (taken (leb 128 G.idle) rested (turned G i x) asleep) ) )))
+  | inr awake ↦
+      leads-then {Q = Played st sw G x}
+        (drive rom x all lt st sw world c b G nib car G.idle seat (below 128 G.idle awake) neat.1 neat.0 small
+          (both (λ k. TidyCar (mine G k)) neat.2 neat.3 x lt))
+        (λ c1 b1 r1.
+          let i = inp st sw r1.0 in
+          leads-map {Q = Played st sw G x}
+            (tail rom x (swept rom all 39 x omega lt) lt world c1 b1 G nib (driven G i nib car)
+              (cond (woken G i car) 0x0C G.idle) r1.1)
+            (λ c' b' r. (r.0, (r1.0, r.1 ∙ sym (skipped (leb 128 G.idle) rested (turned G i x) awake)))))
+  ]
+
+-- ---- The whole of the game's code
+
+abbrev Framed : Game → Cpu → Atari → Type 0
+Framed g c' b' = At c' b' × ((i : Input) × (view b'.ram ≡ frame g i))
+
+half-stick : (x st : ℕ) → st < 256 → half x st ≡ cond (eqb x 0) (st / 16 % 16) (st % 16)
+half-stick x st small = grind_qf
+
+nib-of : (x st d : ℕ) → x < 2 → st < 256
+  → over [ (0x2D, st / 16), (0x2E, st % 16) ] (0x2D + x) d ≡ cond (eqb x 0) (st / 16 % 16) (st % 16)
+nib-of x st d lt small =
+  both (λ i. over [ (0x2D, st / 16), (0x2E, st % 16) ] (0x2D + i) d ≡ cond (eqb i 0) (st / 16 % 16) (st % 16))
+    (omega only small) refl x lt
+
+w-sticks : (ram : ℕ → ℕ) (a d : ℕ) → view (λ j. over [ (0x2D, a), (0x2E, d) ] j (ram j % 256)) ≡ view ram
+w-sticks ram a d = grind_qf
+
+sel-wait : (g : Game) (i : Input) → g.wait ≤ 0x9F → (selected g i).wait ≤ 0x9F
+sel-wait g i small = grind_qf
+
+whole : (rom : List ℕ) → Sweeps rom → (world : ℕ → ℕ) (c : Cpu) (b : Atari) → Drawn c b → Tidy (view b.ram)
+  → Leads rom world c b (Framed (view b.ram))
+whole rom all world c b drawn tidy =
+  let g = view b.ram in
+  let x = active g in
+  let lt : x < 2 = omega in
+  let g1 = ticked g in
+  let some : eqb g.chance 0 ≡ false =
+    elim (decide (eqb g.chance 0)) [ inl none ↦ absurd (tidy.2 (zero-is g.chance none)) | inr e ↦ e ] in
+  leads-then {Q = Framed g} (ticks rom (swept rom all 0 0 omega omega) world c b drawn)
+    (λ c1 b1 r1.
+      let st = c1.a in
+      let byte : st < 256 = r1.0.3.0 in
+      let spot : Spot 0xF2CB g1 x c1 b1 = (r1.0, r1.2, r1.3) in
+      let t0 : b1.ram 0x28 % 256 ≡ g.one.tach = ap (λ t. t.one.tach) r1.2 in
+      let t1 : b1.ram 0x29 % 256 ≡ g.two.tach = ap (λ t. t.two.tach) r1.2 in
+      let nib : ℕ = cond (eqb x 0) (st / 16 % 16) (st % 16) in
+      let hs = half-stick x st byte in
+      let sticks : view (λ j. over [ (0x2D, st / 16), (0x2E, st % 16) ] j (b1.ram j % 256)) ≡ g1 =
+        w-sticks b1.ram (st / 16) (st % 16) ∙ r1.2 in
+      elim (decide (eqb g.one.tach 0 && (eqb g.two.tach 0 && eqb (half x st) 7))) [
+        inl press ↦
+          let i = inp st 0 0 in
+          let path : frame g i ≡ reset g1 = grind_qf only some in
+          leads-then {Q = Framed g}
+            (pre rom 1 x (swept rom all 1 x omega lt) omega omega lt world c1 b1 g1 st g.one.tach g.two.tach 0 g1 spot
+              byte (omega only tidy.3.0) (omega only tidy.4.0) omega press refl r1.1 (t0, (t1, tt)) sticks (λ d. refl))
+            (λ c2 b2 r2.
+              leads-map {Q = Framed g} (resetting rom x all lt world c2 b2 g1 r2.0 some)
+                (λ c' b' r. (r.0, (i, r.1 ∙ sym path))))
+      | inr free ↦
+          leads-then {Q = Framed g}
+            (pre rom 2 x (swept rom all 2 x omega lt) omega omega lt world c1 b1 g1 st g.one.tach g.two.tach 0 g1 spot
+              byte (omega only tidy.3.0) (omega only tidy.4.0) omega (ap not free) refl r1.1 (t0, (t1, tt)) sticks
+              (λ d. refl))
+            (λ c2 b2 r2.
+              let sw = c2.a in
+              let nibf : b2.ram (0x2D + x) % 256 ≡ nib = r2.2 ∙ nib-of x st (b1.ram (0x2D + x) % 256) lt byte in
+              let hold : b2.ram 0x30 % 256 ≡ g.hold = ap (λ t. t.hold) r2.0.1 in
+              let gm : b2.ram 0x00 % 256 ≡ g.game = ap (λ t. t.game) r2.0.1 in
+              elim (decide (eqb (sw % 2) 0)) [
+                inl w0 ↦
+                  let i = inp st sw 0 in
+                  let path : frame g i ≡ reset g1 = grind_qf only (w0, some) in
+                  leads-then {Q = Framed g}
+                    (pre rom 3 x (swept rom all 3 x omega lt) omega omega lt world c2 b2 g1 sw g.hold g.game 0 g1 r2.0
+                      r2.0.0.3.0 (omega only hold) (omega only tidy.0) omega w0 refl tt (hold, (gm, tt))
+                      (pure-none b2.ram g1 r2.0.1) (λ d. refl))
+                    (λ c3 b3 r3.
+                      leads-map {Q = Framed g} (resetting rom x all lt world c3 b3 g1 r3.0 some)
+                        (λ c' b' r. (r.0, (i, r.1 ∙ sym path))))
+              | inr w1 ↦
+                  let g2 = selected g1 (inp st sw 0) in
+                  let G = counted g2 in
+                  leads-then {Q = Framed g} (selects rom x all lt st world c2 b2 g1 nib r2.0 nibf tidy.0 w1)
+                    (λ c3 b3 r3.
+                      leads-then {Q = Framed g}
+                        (counts rom x all lt world c3 b3 g2 nib r3.0 r3.1 (sel-wait g1 (inp st sw 0) tidy.1))
+                        (λ c4 b4 r4.
+                          leads-map {Q = Framed g}
+                            (finish rom x all lt st sw world c4 b4 G r4.0 r4.1 r4.2 (neat g (inp st sw 0) tidy))
+                            (λ c' b' r.
+                              let i = inp st sw r.1.0 in
+                              let freed : resets g i x ≡ false = grind_qf only (free, w1, hs) in
+                              let path : frame g i ≡ played G i x = grind_qf only freed in
+                              (r.0, (i, r.1.1 ∙ sym path)))))
+              ])
+      ])
+
+pub plays-from : (rom : List ℕ) → Sweeps rom → Plays rom
+unfolding Leads
+plays-from rom all world c b drawn tidy = whole rom all world c b drawn tidy

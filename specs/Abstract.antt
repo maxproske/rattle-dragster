@@ -1,0 +1,423 @@
+-- The console run on states that are only partly known. It is the vocabulary of the checker
+-- in src/lift.rt, and claims nothing by itself: proofs/Sound.antt proves that `a_step` covers
+-- what `step` does on the console of Atari.antt, for any `world`.
+--
+-- A register or a flag is `Some` value, or `None` when nothing is known of it. A byte of RAM
+-- is `Byte` v, or `Lost` when nothing is known, or `Kept`: not written since the run began.
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, bit_and, bit_or, bit_xor, cond, eqb, false, leb, length, not, true, ℕ, ⊤, ◌≤◌, ◌&&◌, ◌||◌,
+    ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.List use get_elem?, get_or, replicate, set
+from Rattle.cpu.types use
+    Cpu, Instr, ReadImm, ReadMem, Store, ModifyMem, ModifyA, OneByte, Branch, Pha, Php, Pla, Plp, Jmp, JmpInd, Jsr,
+    Rts, Rti, Brk, Mode, Zp, ZpX, ZpY, Abs, AbsX, AbsY, IndX, IndY,
+    Read, Ora, And, Eor, Adc, Sbc, Cmp, Cpx, Cpy, Bit, Lda, Ldx, Ldy,
+    Reg, RegA, RegX, RegY, Modify, Asl, Lsr, Rol, Ror, Inc, Dec,
+    Implied, Clc, Sec, Cli, Sei, Clv, Cld, Sed, Tax, Tay, Txa, Tya, Tsx, Txs, Inx, Iny, Dex, Dey, Nop,
+    Cond, Bpl, Bmi, Bvc, Bvs, Bcc, Bcs, Bne, Beq
+from Rattle.cpu.specs.Decode use decode
+from Rattle.cpu.specs.Ops use alu, bit, changed, compare, pushed_out
+from Rattle.cpu.specs.Step use ahead, bytes, high, low, stack, target, word
+from Rattle.dragster.types use
+    lift-Cell as Cell, Kept, Byte, Lost,
+    lift-State as State, lift-Next as Next, Stuck, One, Two, lift-Goal as Goal, Boot, Draw, Block
+from Rattle.dragster.types use frame-Game as Game
+from Rattle.dragster.specs.Atari use in_ram, in_rom
+from Rattle.dragster.specs.Frame use power_on, view
+
+-- ---- Values that may be unknown
+
+abbrev pub on1 : {A B : Type 0} → (A → B) → Option A → Option B
+on1 f None = None
+on1 f (Some a) = Some (f a)
+
+abbrev pub on2 : {A B C : Type 0} → (A → B → C) → Option A → Option B → Option C
+on2 f None b = None
+on2 f (Some a) None = None
+on2 f (Some a) (Some b) = Some (f a b)
+
+-- ---- Memory
+
+abbrev pub cell_value : Cell → Option ℕ
+cell_value Kept = None
+cell_value (Byte v) = Some v
+cell_value Lost = None
+
+abbrev pub as_cell : Option ℕ → Cell
+as_cell None = Lost
+as_cell (Some v) = Byte v
+
+-- The byte that a read returns, if it is known: the cartridge's, or a known byte of RAM.
+abbrev pub peek : List ℕ → State → Option ℕ → Option ℕ
+peek rom s None = None
+peek rom s (Some addr) =
+  cond (in_rom (addr % 8192)) (Some (get_or rom (addr % 8192 % 2048) 0 % 256))
+    (cond (in_ram (addr % 8192)) (cell_value (get_or s.ram (addr % 8192 % 128) Lost)) None)
+
+-- A write changes the RAM or nothing.
+abbrev pub write : State → ℕ → Option ℕ → State
+write s addr v =
+  cond (in_ram (addr % 8192)) (record s { ram = set s.ram (addr % 8192 % 128) (as_cell v) }) s
+
+-- The byte k after the opcode.
+abbrev pub operand : List ℕ → State → ℕ → Option ℕ
+operand rom s k = peek rom s (Some (ahead s.pc k))
+
+abbrev pub within : ℕ → ℕ → ℕ → ℕ
+within size base index = (base + index) % size
+
+abbrev pub next_in_page : ℕ → ℕ
+next_in_page at = (at + 1) % 256
+
+-- Where the operand is, as `find` in the processor's spec has it.
+abbrev pub a_find : List ℕ → Mode → State → Option ℕ
+a_find rom Zp s = operand rom s 1
+a_find rom ZpX s = on2 (within 256) (operand rom s 1) s.x
+a_find rom ZpY s = on2 (within 256) (operand rom s 1) s.y
+a_find rom Abs s = on2 word (operand rom s 1) (operand rom s 2)
+a_find rom AbsX s = on2 (within 65536) (on2 word (operand rom s 1) (operand rom s 2)) s.x
+a_find rom AbsY s = on2 (within 65536) (on2 word (operand rom s 1) (operand rom s 2)) s.y
+a_find rom IndX s =
+  let at = on2 (within 256) (operand rom s 1) s.x in
+  on2 word (peek rom s at) (peek rom s (on1 next_in_page at))
+a_find rom IndY s =
+  let at = operand rom s 1 in
+  on2 (within 65536) (on2 word (peek rom s at) (peek rom s (on1 next_in_page at))) s.y
+
+-- ---- Arithmetic and flags
+
+abbrev pub is_zero : ℕ → Bool
+is_zero v = eqb v 0
+
+abbrev pub is_negative : ℕ → Bool
+is_negative v = leb 128 v
+
+abbrev pub a_set_nz : State → Option ℕ → State
+a_set_nz s v = record s { zero = on1 is_zero v; negative = on1 is_negative v }
+
+-- The processor's own registers, for running its spec where all that it needs is known.
+abbrev pub cpu_of : ℕ → Bool → Bool → Cpu
+cpu_of a carry decimal =
+  record { a = a; x = 0; y = 0; s = 0; pc = 0; carry = carry; zero = false; irq_off = false;
+           decimal = decimal; overflow = false; negative = false }
+
+abbrev pub added : Read → ℕ → ℕ → Bool → Bool → Cpu
+added op a m carry decimal = alu op (cpu_of a carry decimal) m
+
+abbrev pub a_of : Cpu → ℕ
+a_of c = c.a
+
+abbrev pub carry_of : Cpu → Bool
+carry_of c = c.carry
+
+abbrev pub zero_of : Cpu → Bool
+zero_of c = c.zero
+
+abbrev pub overflow_of : Cpu → Bool
+overflow_of c = c.overflow
+
+abbrev pub negative_of : Cpu → Bool
+negative_of c = c.negative
+
+-- ADC and SBC need A, the byte, C and D.
+abbrev pub a_sum : Read → Option ℕ → Option ℕ → Option Bool → Option Bool → Option Cpu
+a_sum op a m carry decimal =
+  elim a [ None ↦ None | Some a1 ↦
+  elim m [ None ↦ None | Some m1 ↦
+  elim carry [ None ↦ None | Some c1 ↦
+  elim decimal [ None ↦ None | Some d1 ↦ Some (added op a1 m1 c1 d1) ] ] ] ]
+
+abbrev pub a_add : Read → State → Option ℕ → State
+a_add op s m =
+  record s { a = on1 a_of (a_sum op s.a m s.carry s.decimal); carry = on1 carry_of (a_sum op s.a m s.carry s.decimal);
+             zero = on1 zero_of (a_sum op s.a m s.carry s.decimal);
+             overflow = on1 overflow_of (a_sum op s.a m s.carry s.decimal);
+             negative = on1 negative_of (a_sum op s.a m s.carry s.decimal) }
+
+abbrev pub a_compare : State → Option ℕ → Option ℕ → State
+a_compare s r m =
+  record s { carry = on2 (λ r m. leb m r) r m; zero = on2 (λ r m. eqb r m) r m;
+             negative = on2 (λ r m. leb 128 ((r + 256 - m) % 256)) r m }
+
+abbrev pub a_alu : Read → State → Option ℕ → State
+a_alu Ora s m = a_set_nz (record s { a = on2 bit_or s.a m }) (on2 bit_or s.a m)
+a_alu And s m = a_set_nz (record s { a = on2 bit_and s.a m }) (on2 bit_and s.a m)
+a_alu Eor s m = a_set_nz (record s { a = on2 bit_xor s.a m }) (on2 bit_xor s.a m)
+a_alu Adc s m = a_add Adc s m
+a_alu Sbc s m = a_add Sbc s m
+a_alu Cmp s m = a_compare s s.a m
+a_alu Cpx s m = a_compare s s.x m
+a_alu Cpy s m = a_compare s s.y m
+a_alu Bit s m =
+  record s { zero = on2 (λ a m. eqb (bit_and a m) 0) s.a m; overflow = on1 (bit 64) m; negative = on1 (bit 128) m }
+a_alu Lda s m = a_set_nz (record s { a = m }) m
+a_alu Ldx s m = a_set_nz (record s { x = m }) m
+a_alu Ldy s m = a_set_nz (record s { y = m }) m
+
+-- A shift, INC or DEC of a byte. Only ROL and ROR use C.
+abbrev pub turned : Modify → ℕ → Bool → ℕ
+turned op m carry = changed op (cpu_of 0 carry false) m
+
+abbrev pub a_changed : Modify → State → Option ℕ → Option ℕ
+a_changed Asl s m = on1 (λ v. turned Asl v false) m
+a_changed Lsr s m = on1 (λ v. turned Lsr v false) m
+a_changed Rol s m = on2 (turned Rol) m s.carry
+a_changed Ror s m = on2 (turned Ror) m s.carry
+a_changed Inc s m = on1 (λ v. turned Inc v false) m
+a_changed Dec s m = on1 (λ v. turned Dec v false) m
+
+abbrev pub a_pushed_out : Modify → State → Option ℕ → Option Bool
+a_pushed_out Asl s m = on1 (leb 128) m
+a_pushed_out Lsr s m = on1 (bit 1) m
+a_pushed_out Rol s m = on1 (leb 128) m
+a_pushed_out Ror s m = on1 (bit 1) m
+a_pushed_out Inc s m = s.carry
+a_pushed_out Dec s m = s.carry
+
+abbrev pub a_modify : Modify → State → Option ℕ → State
+a_modify op s m = a_set_nz (record s { carry = a_pushed_out op s m }) (a_changed op s m)
+
+abbrev pub up : ℕ → ℕ
+up v = (v + 1) % 256
+
+abbrev pub down : ℕ → ℕ
+down v = (v + 255) % 256
+
+abbrev pub a_implied : Implied → State → State
+a_implied Clc s = record s { carry = Some false }
+a_implied Sec s = record s { carry = Some true }
+a_implied Cli s = s
+a_implied Sei s = s
+a_implied Clv s = record s { overflow = Some false }
+a_implied Cld s = record s { decimal = Some false }
+a_implied Sed s = record s { decimal = Some true }
+a_implied Tax s = a_set_nz (record s { x = s.a }) s.a
+a_implied Tay s = a_set_nz (record s { y = s.a }) s.a
+a_implied Txa s = a_set_nz (record s { a = s.x }) s.x
+a_implied Tya s = a_set_nz (record s { a = s.y }) s.y
+a_implied Tsx s = a_set_nz (record s { x = s.s }) s.s
+a_implied Txs s = record s { s = s.x }
+a_implied Inx s = a_set_nz (record s { x = on1 up s.x }) (on1 up s.x)
+a_implied Iny s = a_set_nz (record s { y = on1 up s.y }) (on1 up s.y)
+a_implied Dex s = a_set_nz (record s { x = on1 down s.x }) (on1 down s.x)
+a_implied Dey s = a_set_nz (record s { y = on1 down s.y }) (on1 down s.y)
+a_implied Nop s = s
+
+abbrev pub a_register : Reg → State → Option ℕ
+a_register RegA s = s.a
+a_register RegX s = s.x
+a_register RegY s = s.y
+
+abbrev pub a_taken : Cond → State → Option Bool
+a_taken Bpl s = on1 not s.negative
+a_taken Bmi s = s.negative
+a_taken Bvc s = on1 not s.overflow
+a_taken Bvs s = s.overflow
+a_taken Bcc s = on1 not s.carry
+a_taken Bcs s = s.carry
+a_taken Bne s = on1 not s.zero
+a_taken Beq s = s.zero
+
+-- ---- One instruction
+
+abbrev pub on : State → ℕ → State
+on s k = record s { pc = ahead s.pc k }
+
+abbrev pub to : State → ℕ → State
+to s pc = record s { pc = pc }
+
+-- Stuck where the step is not known well enough to follow: a write or a jump to an unknown
+-- address, an unknown stack pointer, or an instruction that the cartridge has no use for.
+-- A branch on an unknown flag goes both ways.
+abbrev pub a_exec : List ℕ → Instr → State → Next
+a_exec rom (ReadImm op) s = One (on (a_alu op s (operand rom s 1)) 2)
+a_exec rom (ReadMem op mode) s = One (on (a_alu op s (peek rom s (a_find rom mode s))) (bytes mode))
+a_exec rom (Store reg mode) s =
+  elim (a_find rom mode s) [
+    None ↦ Stuck
+  | Some addr ↦ One (on (write s addr (a_register reg s)) (bytes mode))
+  ]
+a_exec rom (ModifyMem op mode) s =
+  elim (a_find rom mode s) [
+    None ↦ Stuck
+  | Some addr ↦
+      let old = peek rom s (Some addr) in
+      One (on (a_modify op (write (write s addr old) addr (a_changed op s old)) old) (bytes mode))
+  ]
+a_exec rom (ModifyA op) s = One (on (record (a_modify op s s.a) { a = a_changed op s s.a }) 1)
+a_exec rom (OneByte op) s = One (on (a_implied op s) 1)
+a_exec rom (Branch test) s =
+  elim (operand rom s 1) [
+    None ↦ Stuck
+  | Some distance ↦
+      elim (a_taken test s) [
+        None ↦ Two (to s (target (ahead s.pc 2) distance)) (on s 2)
+      | Some taken ↦ One (cond taken (to s (target (ahead s.pc 2) distance)) (on s 2))
+      ]
+  ]
+a_exec rom Jmp s =
+  elim (on2 word (operand rom s 1) (operand rom s 2)) [ None ↦ Stuck | Some addr ↦ One (to s addr) ]
+a_exec rom Jsr s =
+  elim s.s [
+    None ↦ Stuck
+  | Some sp ↦
+      let pushed = write (write s (stack sp) (Some (high (ahead s.pc 2)))) (stack (sp + 255)) (Some (low (ahead s.pc 2))) in
+      elim (on2 word (operand rom s 1) (peek rom pushed (Some (ahead s.pc 2)))) [
+        None ↦ Stuck
+      | Some addr ↦ One (record pushed { s = Some ((sp + 254) % 256); pc = addr })
+      ]
+  ]
+a_exec rom Rts s =
+  elim s.s [
+    None ↦ Stuck
+  | Some sp ↦
+      elim (on2 word (peek rom s (Some (stack (sp + 1)))) (peek rom s (Some (stack (sp + 2))))) [
+        None ↦ Stuck
+      | Some back ↦ One (record s { s = Some ((sp + 2) % 256); pc = ahead back 1 })
+      ]
+  ]
+a_exec rom Pha s = Stuck
+a_exec rom Php s = Stuck
+a_exec rom Pla s = Stuck
+a_exec rom Plp s = Stuck
+a_exec rom JmpInd s = Stuck
+a_exec rom Rti s = Stuck
+a_exec rom Brk s = Stuck
+
+abbrev pub a_step : List ℕ → State → Next
+a_step rom s =
+  elim (peek rom s (Some s.pc)) [
+    None ↦ Stuck
+  | Some opcode ↦ elim (decode opcode) [ None ↦ Stuck | Some instr ↦ a_exec rom instr s ]
+  ]
+
+-- ---- What a partly known state says of the machine
+
+abbrev pub Fits : {A : Type 0} → Option A → A → Type 0
+Fits None v = ⊤
+Fits (Some k) v = v ≡ k
+
+-- The registers: each known one is as said, and all four hold bytes.
+abbrev pub Holds : State → Cpu → Type 0
+Holds s c =
+  (c.pc ≡ s.pc) × Fits s.a c.a × Fits s.x c.x × Fits s.y c.y × Fits s.s c.s
+  × Fits s.carry c.carry × Fits s.zero c.zero × Fits s.decimal c.decimal × Fits s.overflow c.overflow
+  × Fits s.negative c.negative
+  × (c.a < 256) × (c.x < 256) × (c.y < 256) × (c.s < 256)
+
+-- One byte of RAM against what it was when the run began.
+abbrev pub Agrees : Cell → ℕ → ℕ → Type 0
+Agrees Kept before now = now ≡ before
+Agrees (Byte v) before now = now % 256 ≡ v
+Agrees Lost before now = ⊤
+
+abbrev pub Keeps : (ℕ → ℕ) → State → (ℕ → ℕ) → Type 0
+Keeps before s ram = (length s.ram ≡ 128) × ((j : ℕ) → j < 128 → Agrees (get_or s.ram j Lost) (before j) (ram j))
+
+-- ---- A set of states that the run cannot leave
+
+-- What is known in the second is known alike in the first: whatever the first says of a
+-- machine, the second says too.
+abbrev pub byte_under : Option ℕ → Option ℕ → Bool
+byte_under None None = true
+byte_under (Some w) None = true
+byte_under None (Some v) = false
+byte_under (Some w) (Some v) = eqb w v
+
+abbrev pub flag_under : Option Bool → Option Bool → Bool
+flag_under None None = true
+flag_under (Some w) None = true
+flag_under None (Some v) = false
+flag_under (Some w) (Some v) = cond w v (not v)
+
+abbrev pub cell_under : Cell → Cell → Bool
+cell_under Kept Kept = true
+cell_under Kept (Byte v) = false
+cell_under Kept Lost = true
+cell_under (Byte w) Kept = false
+cell_under (Byte w) (Byte v) = eqb w v
+cell_under (Byte w) Lost = true
+cell_under Lost Kept = false
+cell_under Lost (Byte v) = false
+cell_under Lost Lost = true
+
+abbrev pub Under : State → State → Type 0
+Under t u =
+  (u.pc ≡ t.pc) × (byte_under t.a u.a ≡ true) × (byte_under t.x u.x ≡ true) × (byte_under t.y u.y ≡ true)
+  × (byte_under t.s u.s ≡ true) × (flag_under t.carry u.carry ≡ true) × (flag_under t.zero u.zero ≡ true)
+  × (flag_under t.decimal u.decimal ≡ true) × (flag_under t.overflow u.overflow ≡ true)
+  × (flag_under t.negative u.negative ≡ true) × (length u.ram ≡ 128)
+  × ((j : ℕ) → j < 128 → cell_under (get_or t.ram j Lost) (get_or u.ram j Lost) ≡ true)
+
+-- A successor is under a state of the set, and is not at `avoid` unless it is at `top`.
+abbrev pub Into : List State → ℕ → ℕ → State → Type 0
+Into seen top avoid t =
+  ((t.pc ≡ top) ⊎ (t.pc ≢ avoid)) × ((k : ℕ) × (u : State) × (get_elem? seen k ≡ Some u) × Under t u)
+
+abbrev pub Covered : List State → ℕ → ℕ → Next → Type 0
+Covered seen top avoid Stuck = ⊥
+Covered seen top avoid (One t) = Into seen top avoid t
+Covered seen top avoid (Two t u) = Into seen top avoid t × Into seen top avoid u
+
+-- Each state of the set is at `top` and `Good`, or its step leads into the set.
+abbrev pub Shut : List ℕ → List State → ℕ → ℕ → (State → Type 0) → State → Type 0
+Shut rom seen top avoid Good s = (s.pc ≡ top → Good s) × (s.pc ≢ top → Covered seen top avoid (a_step rom s))
+
+abbrev pub Closed : List ℕ → List State → ℕ → ℕ → (State → Type 0) → Type 0
+Closed rom seen top avoid Good = (k : ℕ) (s : State) → get_elem? seen k ≡ Some s → Shut rom seen top avoid Good s
+
+-- ---- What a state at `top` has to say
+
+-- The bytes of RAM that `view` reads.
+abbrev pub viewed : ℕ → Bool
+viewed j =
+  leb j 2 || eqb j 0x0D || eqb j 0x28 || eqb j 0x29 || eqb j 0x2B || eqb j 0x2C || eqb j 0x30
+  || (leb 0x33 j && leb j 0x3B) || (leb 0x40 j && leb j 0x43) || (leb 0x4A j && leb j 0x4F)
+  || (leb 0x52 j && leb j 0x57)
+
+-- At the first picture: the stack is empty, D is clear, and every byte of RAM is known, with
+-- the game's bytes as `power_on` has them.
+abbrev pub BootGood : State → Type 0
+BootGood t =
+  (t.s ≡ Some 0xFF) × (t.decimal ≡ Some false)
+  × ((bytes : List ℕ) × ((j : ℕ) → j < 128 → get_or t.ram j Lost ≡ Byte (get_or bytes j 0))
+    × (view (λ k. get_or bytes k 0) ≡ power_on) × (get_or bytes 0x0F 0 ≤ 1))
+
+-- After the picture: the stack is empty, D is clear, and no byte that `view` reads was written.
+abbrev pub DrawGood : State → Type 0
+DrawGood t =
+  (t.s ≡ Some 0xFF) × (t.decimal ≡ Some false)
+  × ((j : ℕ) → j < 128 → viewed j ≡ true → get_or t.ram j Lost ≡ Kept)
+
+-- The bytes of RAM that the game's code after the picture goes by: those that `view` reads,
+-- the player whose turn it is, and the two halves of the sticks' byte.
+abbrev pub cared : ℕ → Bool
+cared j = viewed j || eqb j 0x0F || eqb j 0x2D || eqb j 0x2E
+
+-- `Under`, but of the bytes of RAM only those are compared.
+abbrev pub Near : State → State → Type 0
+Near t u =
+  (u.pc ≡ t.pc) × (byte_under t.a u.a ≡ true) × (byte_under t.x u.x ≡ true) × (byte_under t.y u.y ≡ true)
+  × (byte_under t.s u.s ≡ true) × (flag_under t.carry u.carry ≡ true) × (flag_under t.zero u.zero ≡ true)
+  × (flag_under t.decimal u.decimal ≡ true) × (flag_under t.overflow u.overflow ≡ true)
+  × (flag_under t.negative u.negative ≡ true) × (length u.ram ≡ 128)
+  × ((j : ℕ) → j < 128 → cared j ≡ true → cell_under (get_or t.ram j Lost) (get_or u.ram j Lost) ≡ true)
+
+abbrev pub Good : Goal → State → Type 0
+Good Boot t = BootGood t
+Good Draw t = DrawGood t
+Good (Block w) t = Near t w
+
+-- ---- Where a run starts
+
+-- Nothing known but where the processor is; no byte of RAM written yet.
+abbrev pub blank : ℕ → State
+blank pc =
+  record { pc = pc; a = None; x = None; y = None; s = None; carry = None; zero = None; decimal = None;
+           overflow = None; negative = None; ram = replicate 128 Kept }
+
+-- The top of a picture, with the byte at $8F known.
+abbrev pub top_state : ℕ → ℕ → State
+top_state pc v =
+  record { pc = pc; a = None; x = None; y = None; s = Some 0xFF; carry = None; zero = None; decimal = Some false;
+           overflow = None; negative = None; ram = set (replicate 128 Kept) 0x0F (Byte v) }
