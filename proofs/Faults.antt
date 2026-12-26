@@ -1,0 +1,114 @@
+-- What a run on a rig (specs/Faults.antt) shows of the cartridge on a console with a
+-- fault. As in Tape.antt, the processor does the same on the rig as on the console that
+-- the rig stands for: with nothing stuck that is the console of Atari.antt, and with a
+-- stuck bit it is `worn`.
+from RattleGenerated.Prelude use List, Some, bit_xor, refl, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from std.Path use ap, subst, sym, ◌∙◌
+from native.List use get_or
+from Rattle.cpu.specs.Step use pins13, run
+from Rattle.cpu.types use Cpu
+from Rattle.dragster.specs.Atari use Atari, atari
+from Rattle.dragster.specs.Bound use TOP, Wired, machine, ran, vector
+from Rattle.dragster.specs.Frame use car
+from Rattle.dragster.specs.Tape use answers
+from Rattle.dragster.specs.Faults use
+    Flipped, Rig, Shows551, Stuck, pinned, rig, rig_read, rig_value, rig_write, rigged, struck, wore, worn
+from Rattle.dragster.crate.proofs.Tape use Maps, pins-map, run-same
+
+-- ---- The consoles and their rigs
+
+plain-maps : (rom said : List ℕ) → Maps Atari Rig (atari rom (answers said)) rig (rigged rom said 128 0 0)
+plain-maps rom said = (λ b addr. grind, λ b addr. grind, λ b addr v. grind)
+
+worn-maps : (rom said : List ℕ) (at i to : ℕ)
+  → Maps Atari Rig (worn rom (answers said) at i to) rig (rigged rom said at (2 ^ i) to)
+worn-maps rom said at i to = (λ b addr. grind, λ b addr. grind, λ b addr v. grind)
+
+-- To read a byte of RAM on a rig with nothing stuck, turn one bit of it over and write it
+-- back is to turn that bit over in the console.
+strike : (rom said : List ℕ) (b : Atari) (at i : ℕ) → at < 128
+  → rigged rom said 128 0 0 (struck b at i)
+    ≡ rig_write (rig_read (rigged rom said 128 0 0 b) (128 + at)) (128 + at)
+        (bit_xor (rig_value (rigged rom said 128 0 0 b) (128 + at)) (2 ^ i))
+strike rom said b at i small = grind
+
+-- ---- One bit turned over
+
+pub flipped-from : (rom said held : List ℕ) (c0 : Cpu) (n at i m x : ℕ)
+  (c1 : Cpu) (d1 : Rig) (k1 : ℕ) (c2 : Cpu) (d2 : Rig) (k2 : ℕ)
+  → c0.pc ≡ vector rom → Wired c0 → at < 128 → i < 8 → x < 2
+  → run Rig (pins13 Rig rig) n c0
+      (record { rom = rom; said = said; ram = λ k. get_or held k 0; heard = 0; at = 128; weight = 0; to = 0 })
+      ≡ (c1, d1, Some k1)
+  → run Rig (pins13 Rig rig) m c1
+      (rig_write (rig_read d1 (128 + at)) (128 + at) (bit_xor (rig_value d1 (128 + at)) (2 ^ i)))
+      ≡ (c2, d2, Some k2)
+  → c2.pc ≡ TOP → Shows551 (car d2.ram x)
+  → Flipped rom
+flipped-from rom said held c0 n at i m x c1 d1 k1 c2 d2 k2 start wired place bit player went1 went2 top shown =
+  let world = answers said in
+  let f = rigged rom said 128 0 0 in
+  let b0 : Atari = record { ram = λ k. get_or held k 0; heard = 0 } in
+  let maps = pins-map Atari Rig (atari rom world) rig f (plain-maps rom said) in
+  let p1 = run-same Atari Rig (machine rom world) (pins13 Rig rig) f maps n c0 b0 in
+  let r1 = ran rom world n c0 b0 in
+  let wind : f b0 ≡ record { rom = rom; said = said; ram = λ k. get_or held k 0; heard = 0; at = 128; weight = 0; to = 0 } =
+    refl in
+  let on1 : run Rig (pins13 Rig rig) n c0 (f b0) ≡ (c1, d1, Some k1) =
+    ap (λ d. run Rig (pins13 Rig rig) n c0 d) wind ∙ went1 in
+  let cpu1 : r1.0 ≡ c1 = sym p1.0 ∙ ap (λ r. r.0) on1 in
+  let deck1 : f r1.1 ≡ d1 = sym p1.1 ∙ ap (λ r. r.1) on1 in
+  let b1 = struck r1.1 at i in
+  let hit : f b1 ≡ rig_write (rig_read d1 (128 + at)) (128 + at) (bit_xor (rig_value d1 (128 + at)) (2 ^ i)) =
+    subst (λ d. f b1 ≡ rig_write (rig_read d (128 + at)) (128 + at) (bit_xor (rig_value d (128 + at)) (2 ^ i)))
+      deck1 (strike rom said r1.1 at i place) in
+  let p2 = run-same Atari Rig (machine rom world) (pins13 Rig rig) f maps m r1.0 b1 in
+  let r2 = ran rom world m r1.0 b1 in
+  let on2 : run Rig (pins13 Rig rig) m r1.0 (f b1) ≡ (c2, d2, Some k2) =
+    ap (λ d. run Rig (pins13 Rig rig) m r1.0 d) hit
+    ∙ ap (λ c. run Rig (pins13 Rig rig) m c
+        (rig_write (rig_read d1 (128 + at)) (128 + at) (bit_xor (rig_value d1 (128 + at)) (2 ^ i)))) cpu1
+    ∙ went2 in
+  let cpu2 : r2.0 ≡ c2 = sym p2.0 ∙ ap (λ r. r.0) on2 in
+  let ram2 : r2.1.ram ≡ d2.ram = ap (λ d. d.ram) (sym (sym (ap (λ r. r.1) on2) ∙ p2.1)) in
+  ( world, (λ k. get_or held k 0), c0, n, at, i, m, x, start, wired, place, bit, player
+  , (k1, sym p1.2 ∙ ap (λ r. r.2) on1)
+  , (k2, sym p2.2 ∙ ap (λ r. r.2) on2)
+  , ap (λ c. c.pc) cpu2 ∙ top
+  , subst (λ ram. Shows551 (car ram x)) (sym ram2) shown )
+
+-- ---- One bit stuck
+
+pub stuck-from : (rom said held : List ℕ) (c0 : Cpu) (n at i w to x : ℕ) (c1 : Cpu) (d1 : Rig) (cycles : ℕ)
+  → c0.pc ≡ vector rom → Wired c0 → at < 128 → i < 8 → to < 2 → x < 2 → w ≡ 2 ^ i
+  → pinned w to (get_or held at 0) ≡ get_or held at 0
+  → run Rig (pins13 Rig rig) n c0
+      (record { rom = rom; said = said; ram = λ k. get_or held k 0; heard = 0; at = at; weight = w; to = to })
+      ≡ (c1, d1, Some cycles)
+  → c1.pc ≡ TOP → Shows551 (car d1.ram x)
+  → Stuck rom
+stuck-from rom said held c0 n at i w to x c1 d1 cycles start wired place bit value player weight on0 went0 top shown =
+  let on : pinned (2 ^ i) to (get_or held at 0) ≡ get_or held at 0 =
+    subst (λ v. pinned v to (get_or held at 0) ≡ get_or held at 0) weight on0 in
+  let went : run Rig (pins13 Rig rig) n c0
+      (record { rom = rom; said = said; ram = λ k. get_or held k 0; heard = 0; at = at; weight = 2 ^ i; to = to })
+      ≡ (c1, d1, Some cycles) =
+    subst (λ v. run Rig (pins13 Rig rig) n c0
+      (record { rom = rom; said = said; ram = λ k. get_or held k 0; heard = 0; at = at; weight = v; to = to })
+      ≡ (c1, d1, Some cycles)) weight went0 in
+  let world = answers said in
+  let f = rigged rom said at (2 ^ i) to in
+  let b0 : Atari = record { ram = λ k. get_or held k 0; heard = 0 } in
+  let p = run-same Atari Rig (pins13 Atari (worn rom world at i to)) (pins13 Rig rig) f
+    (pins-map Atari Rig (worn rom world at i to) rig f (worn-maps rom said at i to)) n c0 b0 in
+  let r = wore rom world at i to n c0 b0 in
+  let wind : f b0 ≡ record { rom = rom; said = said; ram = λ k. get_or held k 0; heard = 0; at = at; weight = 2 ^ i; to = to } =
+    refl in
+  let ran1 : run Rig (pins13 Rig rig) n c0 (f b0) ≡ (c1, d1, Some cycles) =
+    ap (λ d. run Rig (pins13 Rig rig) n c0 d) wind ∙ went in
+  let cpu : r.0 ≡ c1 = sym p.0 ∙ ap (λ q. q.0) ran1 in
+  let ram : r.1.ram ≡ d1.ram = ap (λ d. d.ram) (sym (sym (ap (λ q. q.1) ran1) ∙ p.1)) in
+  ( world, (λ k. get_or held k 0), c0, n, at, i, to, x, start, wired, place, bit, value, player, on
+  , (cycles, sym p.2 ∙ ap (λ q. q.2) ran1)
+  , ap (λ c. c.pc) cpu ∙ top
+  , subst (λ m. Shows551 (car m x)) (sym ram) shown )

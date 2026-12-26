@@ -17,10 +17,12 @@ pub mod Draws
 pub mod Tape
 pub mod Hops
 pub mod Plays
+pub mod Faults
 
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
-    None, Option, Some, [], false, inl, inr, length, ltb, max, refl, true, ℕ, ◌++◌, ◌∷◌, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌,
+    None, Option, Some, [], bit_xor, cond, eqb, false, inl, inr, length, ltb, max, refl, true, ℕ, ◌++◌, ◌∷◌, ◌%◌, ◌*◌,
+    ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌,
     ◌⊎◌
 from native.List use
     elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, get_or-set-ne, get_or-set_same, length-append, lengths
@@ -30,6 +32,8 @@ from Rattle.dragster.crate.needs use
     play-sweep2-loop-v-preserved-goal,
     lowest-accepts-returns-goal,
     met-go-loop-i-preserved-goal, met-impl-Bus-for-Tape-write-returns-goal, met-met-returns-goal,
+    fault-flipped-returns-goal, fault-go-loop-i-preserved-goal, fault-impl-Bus-for-Worn-write-returns-goal,
+    fault-stuck-returns-goal,
     lift-boot_good-loop-j-preserved-goal, lift-boots-returns-goal, lift-draws-returns-goal, lift-closed-loop-k-preserved-goal, lift-closed-returns-goal,
     search-bound-returns-clause-game-goal,
     search-extend-loop-i-preserved-goal, search-extend-overflow_add-speed-goal,
@@ -48,6 +52,8 @@ from Rattle.dragster.specs.Atari use written
 from Rattle.dragster.specs.Tape use Deck, deck
 from Rattle.dragster.specs.Frame use car, view
 from Rattle.dragster.crate.proofs.Tape use met-from, more
+from Rattle.dragster.crate.proofs.Faults use flipped-from, stuck-from
+from Rattle.dragster.specs.Faults use Rig, Shows551, pinned, rig, rig_read, rig_value, rig_write
 from Rattle.dragster.crate.proofs.Boots use boots-from
 from Rattle.dragster.crate.proofs.Draws use draws-from, lift-from
 from Rattle.dragster.crate.proofs.Plays use plays-from
@@ -360,3 +366,97 @@ play-blocks-loop-k-preserved known =
             ( known.sweep.ensures.value known.if-not-sweep.is
             , known.sweep-else-not-sweep.ensures.value known.if-not-sweep-else-not-sweep.is )
       ] )
+
+-- ---- What a fault could show (src/fault.rt)
+
+-- As for the tape, and the byte with the stuck bit is written as specs/Faults.antt pins it.
+pub fault-impl-Bus-for-Worn-write-returns {𝓁} : fault-impl-Bus-for-Worn-write-returns-goal {𝓁}
+fault-impl-Bus-for-Worn-write-returns known =
+  let kept : known.if-addr-at.kept
+      ≡ cond (eqb (known.args.addr % 128) known.fields_of-self.at)
+          (pinned known.fields_of-self.weight known.fields_of-self.to known.args.val) known.args.val =
+    elim known.if-addr-at.branch [
+      inl there ↦ grind (there.if-addr-at.is, there.hold-kept.ensures.value, there.kept-is)
+    | inr off ↦ grind (off.if-addr-at.is, off.kept-is)
+    ] in
+  elim known.after-if-addr-eq0.branch [
+    inl way ↦
+      let ram : (λ (k : ℕ). get_or known.after-if-addr-eq0.self-ram k 0)
+          ≡ written (λ k. get_or known.fields_of-self.ram k 0) (known.args.addr % 128) known.if-addr-at.kept =
+        fun_ext (λ k. grind (elements, lengths, get_or-set_same, get_or-set-ne, way.deref_mut.ensures.before,
+          way.deref_mut.ensures.after, way.end-value, way.self-ram-is, way.element-value.is, known.invariant_of-self)) in
+      grind (ram, kept, known.end-self, known.fields_of-self.is, way.if-addr-eq0.is, way.if-addr-eq1.is,
+        way.if-addr-eq0-then-addr-eq1.is)
+  | inr way ↦ grind (known.end-self, known.fields_of-self.is, way.self-ram-is, way.not-then-addr-eq0.branch)
+  ]
+
+pub fault-go-loop-i-preserved {𝓁} : fault-go-loop-i-preserved-goal {𝓁}
+fault-go-loop-i-preserved known =
+  let had = known.loop-i.invariant in
+  let stepped : step Rig (pins13 Rig rig) known.loop-i.cpu known.loop-i.pins
+      ≡ (known.borrow-step_6507-2.new, known.borrow-step_6507.new, Some known.in-Some.field-0) =
+    grind (known.step_6507.ensures.value, known.in-Some.is) in
+  let next = more Rig (pins13 Rig rig) known.loop-i.i known.args.cpu.old known.args.pins.old known.loop-i.cpu
+    known.loop-i.pins had.1.0 had.1.1 known.borrow-step_6507-2.new known.borrow-step_6507.new known.in-Some.field-0
+    stepped in
+  let on : suc known.loop-i.i ≡ known.i.result = omega only known.i.is in
+  ( omega only (known.loop-i-test.is, known.i.is)
+  , ( next.0
+    , subst (λ m. run Rig (pins13 Rig rig) m known.args.cpu.old known.args.pins.old
+        ≡ (known.borrow-step_6507-2.new, known.borrow-step_6507.new, Some next.0)) on next.1 ) )
+
+-- The run was on the bytes given, from their reset vector. Between its two parts one bit of
+-- one byte of RAM was turned over, and the car read at its end is the one that `Flipped` names.
+pub fault-flipped-returns {𝓁} : fault-flipped-returns-goal {𝓁}
+fault-flipped-returns known accepted =
+  let went1 = known.go.ensures.value known.if-not-go.is in
+  let went2 = known.go-2.ensures.value known.if-not-go-2.is in
+  let d1 = known.borrow-go-2.new in
+  let at = known.args.at in
+  let turned : known.borrow-write.new
+      ≡ rig_write (rig_read d1 (128 + at)) (128 + at) (bit_xor (rig_value d1 (128 + at)) (2 ^ known.args.bit)) =
+    grind (known.fields_of-pins.is, known.place.is, known.read-old.ensures.value, known.read-old.ensures.state,
+      known.write.ensures.value, known.weigh.ensures.value known.if-bit-ge8.is) in
+  let ram : known.borrow-go-4.new.ram ≡ (λ (k : ℕ). get_or known.deref-3.result.now k 0) =
+    grind (elements, known.deref-3.ensures.value, known.fields_of-pins-2.is, known.fields_of-pins-bus.is) in
+  let seen = subst (λ m. (known.args.player < 2) × Shows551 (car m known.args.player)) (sym ram)
+    (known.shows.ensures.value accepted) in
+  flipped-from known.args.rom known.args.said known.args.ram _ known.args.first at known.args.bit known.args.rest
+    known.args.player known.borrow-go.new d1 went1.0 known.borrow-go-3.new known.borrow-go-4.new went2.0
+    (grind (elements, get_elem?-eq-get_or, known.pc.is, known.element-value.is, known.element-value-2.is,
+      known.deref.ensures.value, known.deref-2.ensures.value, known.ranges-value.value, known.ranges-value-2.value))
+    (known.ranges.a, known.ranges.x, known.ranges.y, known.ranges.s)
+    known.if-at-ge128.is
+    known.if-bit-ge8.is
+    seen.0
+    went1.1
+    (subst (λ d. run Rig (pins13 Rig rig) known.args.rest known.borrow-go.new d
+      ≡ (known.borrow-go-3.new, known.borrow-go-4.new, Some went2.0)) turned went2.1)
+    known.if-pc-ne61462.is
+    seen.1
+
+-- The run was on the bytes given, from their reset vector, on a rig with the one stuck bit
+-- that `Stuck` names, and the RAM at power-on had that bit at its value.
+pub fault-stuck-returns {𝓁} : fault-stuck-returns-goal {𝓁}
+fault-stuck-returns known accepted =
+  let went = known.go.ensures.value known.if-not-go.is in
+  let ram : known.borrow-go-2.new.ram ≡ (λ (k : ℕ). get_or known.deref-3.result.now k 0) =
+    grind (elements, known.deref-3.ensures.value, known.fields_of-pins.is, known.fields_of-pins-bus.is) in
+  let seen = subst (λ m. (known.args.player < 2) × Shows551 (car m known.args.player)) (sym ram)
+    (known.shows.ensures.value accepted) in
+  let before : get_or known.args.ram known.args.at 0 ≡ known.element-value.value =
+    grind (elements, get_elem?-eq-get_or, known.element-value.is, known.deref-before.ensures.value) in
+  stuck-from known.args.rom known.args.said known.args.ram _ known.args.steps known.args.at known.args.bit
+    known.weigh-weight.result known.args.to known.args.player known.borrow-go.new known.borrow-go-2.new went.0
+    (grind (elements, get_elem?-eq-get_or, known.pc.is, known.element-value-2.is, known.element-value-3.is,
+      known.deref.ensures.value, known.deref-2.ensures.value, known.ranges-value.value, known.ranges-value-2.value))
+    (known.ranges.a, known.ranges.x, known.ranges.y, known.ranges.s)
+    known.if-at-ge128.is
+    known.if-bit-ge8.is
+    known.if-to-ge2.is
+    seen.0
+    (known.weigh-weight.ensures.value known.if-bit-ge8.is)
+    (grind (before, known.hold.ensures.value, known.if-hold-before.is))
+    went.1
+    known.if-pc-ne61462.is
+    seen.1

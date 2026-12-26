@@ -9,6 +9,8 @@ from Rattle.dragster.types use lift-State, Byte, Kept, Lost
 from Rattle.cpu.specs.Step use pins13, run
 from Rattle.dragster.specs.Tape use Deck, deck
 from Rattle.dragster.crate.given use met-go-given
+from Rattle.dragster.crate.given use fault-go-given
+from Rattle.dragster.specs.Faults use Rig, rig
 from Rattle.dragster.crate.given use play-blocks-given, play-sweep-given, play-sweep1-given, play-sweep2-given, play-sweep3-given
 from Rattle.dragster.specs.Blocks use Case, Swept
 from Rattle.dragster.crate.given use lift-boot_good-given, lift-closed-given, lift-draw_good-given, lift-near-given, lift-under-given
@@ -119,4 +121,11 @@ abbrev pub play-blocks {𝓁} : play-blocks-given {𝓁, _}
 play-blocks = record {
   loop-k = λ now. (now.k ≤ 40) × ((i : ℕ) → i < now.k → Swept now.rom.now i 0 × Swept now.rom.now i 1);
   loop-k-measure = λ now. 40 - now.k;
+}
+
+abbrev pub fault-go {𝓁} : fault-go-given {𝓁, _}
+fault-go = record {
+  loop-i = λ now. (now.i ≤ now.steps)
+    × ((cycles : ℕ) × (run Rig (pins13 Rig rig) now.i now.args.cpu.old now.args.pins.old ≡ (now.cpu.old, now.pins.old, Some cycles)));
+  loop-i-measure = λ now. now.steps - now.i;
 }

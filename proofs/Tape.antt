@@ -18,7 +18,7 @@ from Rattle.dragster.specs.Tape use Deck, answers, deck, wound
 -- ---- Any two buses
 
 -- `f` takes a state of one bus to a state of another that reads the same and goes the same way.
-abbrev Maps : (A B : Type 0) → Bus A → Bus B → (A → B) → Type 0
+abbrev pub Maps : (A B : Type 0) → Bus A → Bus B → (A → B) → Type 0
 Maps A B from to f =
   ((a : A) (addr : ℕ) → to.value (f a) addr ≡ from.value a addr)
   × ((a : A) (addr : ℕ) → to.after_read (f a) addr ≡ f (from.after_read a addr))
@@ -63,7 +63,7 @@ exec-same A B from to f m Rti c a = grind (m.0, m.1, m.2)
 exec-same A B from to f m Brk c a = grind (m.0, m.1, m.2)
 
 -- One instruction, and then any number.
-abbrev Same : {A B : Type 0} → (A → B) → Cpu × A × Option ℕ → Cpu × B × Option ℕ → Type 0
+abbrev pub Same : {A B : Type 0} → (A → B) → Cpu × A × Option ℕ → Cpu × B × Option ℕ → Type 0
 Same f plain mapped = (mapped.0 ≡ plain.0) × (mapped.1 ≡ f plain.1) × (mapped.2 ≡ plain.2)
 
 step-same : (A B : Type 0) (from : Bus A) (to : Bus B) (f : A → B) → Maps A B from to f
@@ -74,7 +74,7 @@ step-same A B from to f m c a = go (decode (from.value a c.pc)) refl
     go None e = grind (e, m.0, m.1, m.2)
     go (Some instr) e = grind (e, m.0, m.1, m.2, exec-same A B from to f m instr c (from.after_read a c.pc))
 
-run-same : (A B : Type 0) (from : Bus A) (to : Bus B) (f : A → B) → Maps A B from to f
+pub run-same : (A B : Type 0) (from : Bus A) (to : Bus B) (f : A → B) → Maps A B from to f
   → (n : ℕ) (c : Cpu) (a : A) → Same f (run A from n c a) (run B to n c (f a))
 run-same A B from to f m zero c a = (refl, refl, refl)
 run-same A B from to f m (suc n) c a =
@@ -88,7 +88,7 @@ run-same A B from to f m (suc n) c a =
 
 -- ---- The console and its deck
 
-pins-map : (A B : Type 0) (from : Bus A) (to : Bus B) (f : A → B) → Maps A B from to f
+pub pins-map : (A B : Type 0) (from : Bus A) (to : Bus B) (f : A → B) → Maps A B from to f
   → Maps A B (pins13 A from) (pins13 B to) f
 pins-map A B from to f m = (λ a addr. m.0 a (addr % 8192), λ a addr. m.1 a (addr % 8192), λ a addr v. m.2 a (addr % 8192) v)
 

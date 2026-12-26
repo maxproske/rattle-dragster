@@ -65,13 +65,17 @@ Is the 5.57 run itself fair? I'd say yes. It's player 1 in game 1, no disqualifi
 
 Also, the 5.57 run is a run on the model, where the timer and the video chip always read 0. It has not been played back on a real console.
 
+## What if RAM fails?
+
+One flipped or stuck RAM bit can give a legal finish with 5.51 in the clock. [Three checked examples](BITFLIPS.md) show how. This is a separate result about a faulty console and says nothing about the disputed record.
+
 ## Running it
 
 You need x86-64 Linux with AVX2 (an emulated container on an Apple Silicon Mac works, that's what I used), Bazel 9.3.1, and Rattle at commit `3237c1496bb7566637d2bacf51c67d8c984d4e56` checked out next to this repo as `../rattle`, with its compiler at `../rattle/rattle/build/rattle`.
 
     bazel build //...
 
-That checks every proof. Then for the cartridge, about 5 minutes:
+That checks every proof. Then check the cartridge (several minutes):
 
     tools/lowest.sh ROM "$(bazel info bazel-bin)/dragster"
 

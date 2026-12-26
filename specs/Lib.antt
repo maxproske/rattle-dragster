@@ -1,7 +1,8 @@
 -- What this project claims. Read Bound (the theorem about the cartridge), which rests on
 -- Atari (the console as the processor sees it) and Frame (one pass of the game's main loop).
 -- Rules is the car alone, for the search. Abstract, Blocks and Tape are the vocabulary of the
--- checkers and of the run; they claim nothing by themselves.
+-- checkers and of the run; they claim nothing by themselves. Faults is apart from the
+-- theorem: what the cartridge could show on a console that is broken.
 pub mod Rules
 pub mod Frame
 pub mod Atari
@@ -9,6 +10,7 @@ pub mod Bound
 pub mod Abstract
 pub mod Tape
 pub mod Blocks
+pub mod Faults
 
 pub from Rules use *
 pub from Frame use *
@@ -17,3 +19,4 @@ pub from Bound use *
 pub from Abstract use *
 pub from Tape use *
 pub from Blocks use *
+pub from Faults use *

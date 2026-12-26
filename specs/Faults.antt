@@ -1,0 +1,112 @@
+-- What a fault in the console could make this cartridge show. `Bound` says that no play
+-- shows a time below 5.57 on a console that does what Atari.antt says. These are two ways
+-- in which a console can fail to, and for each the claim that there is such a fault and a
+-- play with it that shows 5.51: for some bit, not for every bit. Neither says that it ever
+-- happened. The rest of the file is the vocabulary of the checkers in src/fault.rt, and
+-- claims nothing.
+from RattleGenerated.Prelude use
+    List, Option, Some, bit_and, bit_or, bit_xor, cond, eqb, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌||◌, ◌≡◌, ◌≢◌, ◌≤◌
+from native.List use get_or
+from Rattle.cpu.specs.Step use Bus, pins13, run
+from Rattle.cpu.types use Cpu
+from Rattle.dragster.types use frame-Car as Car
+from Rattle.dragster.specs.Atari use Atari, atari, in_ram, in_rom, written
+from Rattle.dragster.specs.Bound use TOP, Wired, ran, vector
+from Rattle.dragster.specs.Frame use car
+from Rattle.dragster.specs.Tape use SPAN
+
+-- A car over the line, not disqualified and stopped, with 5.51 on the screen. The clock's
+-- third byte is not drawn, so nothing is asked of it.
+abbrev pub Shows551 : Car → Type 0
+Shows551 c = (c.out ≡ 0) × (0x61 ≤ c.far) × (c.off ≢ 0) × (c.high ≡ 0x05) × (c.mid ≡ 0x51)
+
+-- ---- One bit of RAM turned over, once
+
+-- The console with bit i of byte `at` of its RAM turned over, and nothing else changed.
+abbrev pub struck : Atari → ℕ → ℕ → Atari
+struck b at i = record b { ram = written b.ram at (bit_xor (b.ram at % 256) (2 ^ i)) }
+
+-- n instructions, then that bit, then m more instructions with the same `world`.
+abbrev pub upset : List ℕ → (ℕ → ℕ) → Cpu → Atari → ℕ → ℕ → ℕ → ℕ → Cpu × Atari × Option ℕ
+upset rom world c b n at i m = ran rom world m (ran rom world n c b).0 (struck (ran rom world n c b).1 at i)
+
+-- For some RAM and registers at power-on, some bit of some byte of RAM and some moment
+-- between two instructions: with that bit turned over once at that moment, some play ends
+-- at the top of a picture that shows 5.51. The processor stays inside its spec before and
+-- after. Nothing is asked of the moment: it may be after the car has stopped, and the bit
+-- may be one of the clock. `flipped` in src/fault.rt proves it of a cartridge by running it.
+abbrev pub Flipped : List ℕ → Type 0
+Flipped rom =
+  (world : ℕ → ℕ) × (ram0 : ℕ → ℕ) × (c0 : Cpu) × (n : ℕ) × (at : ℕ) × (i : ℕ) × (m : ℕ) × (x : ℕ)
+  × (c0.pc ≡ vector rom) × Wired c0 × (at < 128) × (i < 8) × (x < 2)
+  × ((first : ℕ) × ((ran rom world n c0 (record { ram = ram0; heard = 0 })).2 ≡ Some first))
+  × ((rest : ℕ) × ((upset rom world c0 (record { ram = ram0; heard = 0 }) n at i m).2 ≡ Some rest))
+  × ((upset rom world c0 (record { ram = ram0; heard = 0 }) n at i m).0.pc ≡ TOP)
+  × Shows551 (car (upset rom world c0 (record { ram = ram0; heard = 0 }) n at i m).1.ram x)
+
+-- ---- One bit of RAM stuck, from power-on
+
+-- What a byte holds once v is written to it, if its bit of weight w is stuck at `to`.
+abbrev pub pinned : ℕ → ℕ → ℕ → ℕ
+pinned w to v = cond (eqb to 0) (bit_and v (255 - w)) (bit_or v w)
+
+-- The console of Atari.antt, but for a write to byte `at` of the RAM: bit i stays at `to`.
+abbrev pub worn : List ℕ → (ℕ → ℕ) → ℕ → ℕ → ℕ → Bus Atari
+worn rom world at i to = record {
+    value = (atari rom world).value;
+    after_read = (atari rom world).after_read;
+    after_write = λ b addr v.
+      cond (in_ram addr)
+        (record b { ram = written b.ram (addr % 128) (cond (eqb (addr % 128) at) (pinned (2 ^ i) to v) v) }) b;
+  }
+
+-- The 6507 on that console, for n instructions.
+abbrev pub wore : List ℕ → (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ → Cpu → Atari → Cpu × Atari × Option ℕ
+wore rom world at i to n c b = run Atari (pins13 Atari (worn rom world at i to)) n c b
+
+-- For some bit of some byte of RAM, some value and some RAM at power-on that has the bit
+-- at that value: on the console with that one bit stuck, some play ends at the top of a
+-- picture that shows 5.51, and the processor stays inside its spec. `stuck` in
+-- src/fault.rt proves it of a cartridge.
+abbrev pub Stuck : List ℕ → Type 0
+Stuck rom =
+  (world : ℕ → ℕ) × (ram0 : ℕ → ℕ) × (c0 : Cpu) × (n : ℕ) × (at : ℕ) × (i : ℕ) × (to : ℕ) × (x : ℕ)
+  × (c0.pc ≡ vector rom) × Wired c0 × (at < 128) × (i < 8) × (to < 2) × (x < 2)
+  × (pinned (2 ^ i) to (ram0 at) ≡ ram0 at)
+  × ((cycles : ℕ) × ((wore rom world at i to n c0 (record { ram = ram0; heard = 0 })).2 ≡ Some cycles))
+  × ((wore rom world at i to n c0 (record { ram = ram0; heard = 0 })).0.pc ≡ TOP)
+  × Shows551 (car (wore rom world at i to n c0 (record { ram = ram0; heard = 0 })).1.ram x)
+
+-- ---- The console that src/fault.rt runs: Tape.antt's deck, with a stuck bit
+
+-- `at` is the byte with the stuck bit, `weight` is that bit's weight and `to` its value.
+-- With `at` at 128 no byte is meant, and nothing is stuck.
+pub record Rig : Type 0 where
+  pub rom : List ℕ
+  pub said : List ℕ
+  pub ram : ℕ → ℕ
+  pub heard : ℕ
+  pub at : ℕ
+  pub weight : ℕ
+  pub to : ℕ
+
+abbrev pub rig_value : Rig → ℕ → ℕ
+rig_value d addr =
+  cond (in_rom addr) (get_or d.rom (addr % 2048) 0 % 256)
+    (cond (in_ram addr) (d.ram (addr % 128) % 256) (get_or d.said d.heard 0 % 256))
+
+abbrev pub rig_read : Rig → ℕ → Rig
+rig_read d addr = cond (in_rom addr || in_ram addr) d (record d { heard = (d.heard + 1) % SPAN })
+
+abbrev pub rig_write : Rig → ℕ → ℕ → Rig
+rig_write d addr v =
+  cond (in_ram addr)
+    (record d { ram = written d.ram (addr % 128) (cond (eqb (addr % 128) d.at) (pinned d.weight d.to v) v) }) d
+
+abbrev pub rig : Bus Rig
+rig = record { value = rig_value; after_read = rig_read; after_write = rig_write }
+
+-- The rig that stands for a console.
+abbrev pub rigged : List ℕ → List ℕ → ℕ → ℕ → ℕ → Atari → Rig
+rigged rom said at weight to b =
+  record { rom = rom; said = said; ram = b.ram; heard = b.heard % SPAN; at = at; weight = weight; to = to }

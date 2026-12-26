@@ -3,15 +3,23 @@
 #![targets("x86_64-linux")]
 
 mod check;
+mod fault;
 mod frame;
 mod lift;
 mod lowest;
 mod met;
 mod play;
 mod search;
+mod witness;
 
+/// Without an argument, the theorem. With one, what a fault could show: see BITFLIPS.md.
 #[unconfined]
 #[partial]
 fn main() {
-    check::run(check::dump());
+    let mut args = std::env::args();
+    let _ = args.next();
+    match args.next() {
+        Some(_) => witness::run(check::dump()),
+        None => check::run(check::dump()),
+    }
 }
