@@ -26,9 +26,9 @@ How it gets there:
 
 The checkers are themselves proved, so a "yes" from them is a theorem about the bytes you fed in. No axioms and no holes.
 
-### Can the game execute code from RAM?
+### Can player inputs make the game execute code from RAM?
 
-No. After **any number of instructions** from power-on, including during startup and between pictures, the program counter is at one of 778 instruction starts in ROM. At each of the three return instructions, the next address must follow a call to that routine. This is [`Flow`](specs/Bound.antt), part of `Bound`. The same checker proves it and the time limit together.
+No. This rules out arbitrary code execution (ACE) by injecting instructions into RAM. After **any number of instructions** from power-on, including during startup and between pictures, the program counter is at one of 778 instruction starts in ROM. At each of the three return instructions, the next address must follow a call to that routine. This is [`Flow`](specs/Bound.antt), part of `Bound`. The same checker proves it and the time limit together.
 
 You can check the address list by starting at the reset vector, following both paths of every branch, taking direct jumps, following both the call and its continuation, and stopping at returns. Each bit of `starts_word` marks one address from `$F000` up, low bit first. The proof checks membership in that fixed list. It doesn't prove that every listed address is reachable or that a return always matches the most recent call.
 
@@ -54,6 +54,20 @@ No, and each way I could think of has its own lemma. They all feed into `game-ha
 
 Is the 5.57 run itself fair? I'd say yes. It's player 1 in game 1, no disqualification, using the gas button, stick left and two presses of Reset before the race that counts. (The file also has player 2 driving and the colour switch flipping a lot. Neither matters, the replay gets to 5.57 without either.) It is timed to the frame though, so good luck.
 
+## How few presses does 5.57 take?
+
+**One gas press and nine pulls left.** Start with both controls up. Count presses during the countdown and exclude Reset. In game 1, player 2 holds left before the light, presses gas three turns early and lets go of the stick on turn 0. Tap left on turns 10, 30, 55, 86, 95, 108 and 117. Pull left on 144, hold it through the line and release gas on 145.
+
+After [building](#running-it), replay the [ten-press run](tools/buttons.awk) with the proved checker and run the separate [input search](tools/buttons.cpp).
+
+    awk -f tools/buttons.awk > buttons.inputs
+    tools/lowest.sh ROM "$(bazel info bazel-bin)/dragster" buttons.inputs
+    c++ -O3 -std=c++17 tools/buttons.cpp -o /tmp/buttons && /tmp/buttons
+
+The checker proves the finish. The game 1 minimum comes from an exhaustive C++ search over all 512 starts in [the rules](specs/Rules.antt). Eight pulls with unlimited gas reach at most 24,803, **29 short**. Never releasing gas, even with a delayed press or no press, reaches at most 24,010. Nine pulls need eight releases, so the run also minimizes contact changes at 19.
+
+How soon can you stop changing inputs on other 5.57 runs? In the model, you can leave both controls up for the last 15 turns or hold a fixed combination for 33. One turn longer fails in either case. These input bounds are computational results without Rattle proofs.
+
 ## What you still have to trust
 
 - **The 6507 spec is the real chip.** Tested, not proved: all 1,510,000 [SingleStepTests](https://github.com/SingleStepTests/65x02) vectors for the 151 documented opcodes pass. An undocumented opcode stops the model, and the proof shows the game never reaches one.
@@ -67,7 +81,7 @@ Also, the 5.57 run is a run on the model, where the timer and the video chip alw
 
 ## What if RAM fails?
 
-One flipped or stuck RAM bit can give a legal finish with 5.51 in the clock. [Three checked examples](BITFLIPS.md) show how. This is a separate result about a faulty console and says nothing about the disputed record.
+One flipped or stuck RAM bit can leave a car over the line with 5.51 on the clock and no disqualification. [Three checked examples](BITFLIPS.md) show how. This is a separate result about a faulty console and says nothing about the disputed record.
 
 ## Running it
 
