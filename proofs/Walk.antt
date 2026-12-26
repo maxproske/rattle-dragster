@@ -12,9 +12,9 @@ from Rattle.cpu.types use Cpu
 from Rattle.dragster.types use
     lift-Cell as Cell, Kept, Byte, Lost, lift-State as State, lift-Next as Next, Stuck, One, Two
 from Rattle.dragster.specs.Atari use Atari
-from Rattle.dragster.specs.Bound use machine, ran
+from Rattle.dragster.specs.Bound use Code, Flow, machine, ran, returns
 from Rattle.dragster.specs.Abstract use
-    Agrees, Closed, Covered, Fits, Holds, Into, Keeps, Near, Under, a_step, byte_under, cared, cell_under, flag_under
+    Agrees, Closed, Covered, Edges, Fits, Holds, Into, Keeps, Near, Under, a_step, byte_under, cared, cell_under, flag_under
 from Rattle.dragster.crate.proofs.Bound use Fine, later, later-fine
 from Rattle.dragster.crate.proofs.Sound use Meets, Steps, step-sound
 
@@ -103,6 +103,20 @@ advance before seen top avoid (Two t u) r covered steps =
     | inr m ↦ into before seen top avoid u r.0 r.1 covered.1 m
     ] )
 
+edge : (before : ℕ → ℕ) (pc : ℕ) (next : Next) (r : Cpu × Atari × Option ℕ)
+  → Edges pc next → Steps before next r → returns pc r.0.pc ≡ true
+edge before pc Stuck r ok steps = absurd ok
+edge before pc (One t) r ok steps = ap (returns pc) steps.0.0.0 ∙ ok
+edge before pc (Two t u) r ok steps =
+  elim steps.0 [ inl m ↦ ap (returns pc) m.0.0 ∙ ok.0 | inr m ↦ ap (returns pc) m.0.0 ∙ ok.1 ]
+
+flow : (rom : List ℕ) (world before : ℕ → ℕ) (s : State) (c : Cpu) (b : Atari)
+  → Meets before s c b → Code s.pc × Edges s.pc (a_step rom s) → Flow rom world c b
+flow rom world before s c b m ok =
+  let r = step Atari (machine rom world) c b in
+  ( subst Code (sym m.0.0) ok.0
+  , ap (λ pc. returns pc r.0.pc) m.0.0 ∙ edge before s.pc (a_step rom s) r ok.1 (step-sound rom world before s c b m.0 m.1) )
+
 -- ---- Any number of steps
 
 unroll : (B : Type 0) (bus : Bus B) (n : ℕ) (c : Cpu) (b : B) (went : Fine (step B bus c b).2)
@@ -176,11 +190,11 @@ pub walk : (rom : List ℕ) (world before : ℕ → ℕ) (seen : List State) (to
   → Closed rom seen top avoid Good → (c : Cpu) (b : Atari) (k : ℕ) (s : State) → get_elem? seen k ≡ Some s
   → Meets before s c b → s.pc ≢ top → (n : ℕ)
   → ((cycles : ℕ) × ((ran rom world n c b).2 ≡ Some cycles) × ((ran rom world n c b).0.pc ≢ top)
-      × ((n ≡ 0) ⊎ ((ran rom world n c b).0.pc ≢ avoid)))
+      × ((n ≡ 0) ⊎ ((ran rom world n c b).0.pc ≢ avoid)) × Flow rom world (ran rom world n c b).0 (ran rom world n c b).1)
     ⊎ ((j : ℕ) × (0 < j) × (j ≤ n) × (cycles : ℕ) × ((ran rom world j c b).2 ≡ Some cycles)
       × ((t : State) × Good t × (t.pc ≡ top) × Meets before t (ran rom world j c b).0 (ran rom world j c b).1))
 walk rom world before seen top avoid Good closed c b k s member m away zero =
-  inl (0, refl, (λ at. away (sym m.0.0 ∙ at)), inl refl)
+  inl (0, refl, (λ at. away (sym m.0.0 ∙ at)), inl refl, flow rom world before s c b m ((closed k s member).2 away))
 walk rom world before seen top avoid Good closed c b k s member m away (suc n) =
   let one = step Atari (machine rom world) c b in
   let moved = advance before seen top avoid (a_step rom s) one ((closed k s member).1 away)
@@ -190,7 +204,9 @@ walk rom world before seen top avoid Good closed c b k s member m away (suc n) =
     inl inside ↦
       let here = subst (λ r. In before seen top avoid r) (sym (whole n))
         (in-later before seen top avoid (ran rom world n one.0 one.1) moved.0.0 inside) in
-      inl ( here.6.0, here.6.1, (λ at. here.3 (sym here.5.0.0 ∙ at)), inr (λ at. here.4 (sym here.5.0.0 ∙ at)) )
+      inl ( here.6.0, here.6.1, (λ at. here.3 (sym here.5.0.0 ∙ at)), inr (λ at. here.4 (sym here.5.0.0 ∙ at))
+          , flow rom world before here.1 (ran rom world (suc n) c b).0 (ran rom world (suc n) c b).1 here.5
+              ((closed here.0 here.1 here.2).2 here.3) )
   | inr out ↦
       let there = subst (λ r. At before top Good r) (sym (whole out.0))
         (at-later before top Good (ran rom world out.0 one.0 one.1) moved.0.0 out.2) in

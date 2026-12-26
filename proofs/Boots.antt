@@ -53,7 +53,7 @@ boots-from rom seen s0 away member un closed world ram0 c0 at wired n =
       , λ j lt. subst (λ cell. Agrees cell (ram0 j) (ram0 j)) (sym (get_or-replicate Kept Lost 128 lt)) refl ) ) in
   let m : Meets ram0 s0 c0 b0 = under-meets ram0 (blank (vector rom)) s0 c0 b0 un m0 in
   elim (walk rom world ram0 seen TOP TOP (Good Boot) closed c0 b0 0 s0 member m (λ e. away (sym un.0 ∙ e)) n) [
-    inl inside ↦ inl (inside.0, inside.1, inside.2)
+    inl inside ↦ inl (inside.0, inside.1, inside.2, inside.4)
   | inr out ↦
       inr ( out.0, out.1, out.2, out.3, out.4
           , boot-exit ram0 out.5.0 (ran rom world out.0 c0 b0).0 (ran rom world out.0 c0 b0).1 out.5.1 out.5.2 out.5.3 )

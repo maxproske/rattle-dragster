@@ -13,11 +13,11 @@ from Rattle.dragster.types use
     lift-Cell as Cell, Kept, Byte, Lost, lift-State as State, Boot, Draw, frame-Game as Game, frame-Input as Input
 from Rattle.dragster.specs.Atari use Atari
 from Rattle.dragster.specs.Bound use
-    At, Between, Boots, DRAWN, Drawn, Draws, Frames, Lift, Plays, Reached, TOP, Tidy, machine, ran
+    At, Between, Boots, Flow, DRAWN, Drawn, Draws, Frames, Lift, Plays, Reached, TOP, Tidy, machine, ran
 from Rattle.dragster.specs.Frame use frame, view
 from Rattle.dragster.specs.Abstract use
     Agrees, Closed, DrawGood, Fits, Good, Holds, Keeps, Under, top_state, viewed
-from Rattle.dragster.crate.proofs.Bound use Fine, join
+from Rattle.dragster.crate.proofs.Bound use Fine, carry-flow, join
 from Rattle.dragster.crate.proofs.Boots use view-same
 from Rattle.dragster.crate.proofs.Sound use Meets
 from Rattle.dragster.crate.proofs.Walk use under-meets, walk
@@ -65,7 +65,7 @@ drawn rom seen world c b v s k member un closed at lives n =
   elim (walk rom world b.ram seen DRAWN TOP (Good Draw) closed c b k s member m
       (λ e. absurd (omega only (sym un.0 ∙ e))) (suc n)) [
     inl inside ↦
-      inr (inl (inside.0, inside.1, elim inside.3 [ inl none ↦ absurd (omega only none) | inr clear ↦ clear ]))
+      inr (inl (inside.0, inside.1, elim inside.3 [ inl none ↦ absurd (omega only none) | inr clear ↦ clear ], inside.4))
   | inr out ↦
       inr (inr ( out.0, out.1, out.2, out.3, out.4
                , draw-exit b.ram out.5.0 (ran rom world out.0 c b).0 (ran rom world out.0 c b).1 out.5.1 out.5.2 out.5.3 ))
@@ -97,7 +97,8 @@ frames-from rom draws plays world c b at tidy n =
       elim (plays world mid.0 mid.1 shown.0 (subst Tidy (sym shown.1) tidy) (n - j)) [
         inl between ↦
           inr (inl ( (joined.2 (between.0, between.1)).0, (joined.2 (between.0, between.1)).1
-                   , λ top. between.2 (sym (ap (λ r. r.pc) joined.0) ∙ top) ))
+                   , λ top. between.2 (sym (ap (λ r. r.pc) joined.0) ∙ top)
+                   , carry-flow {rom = rom} {world = world} joined.0 joined.1 between.3 ))
       | inr again ↦
           let k = again.0 in
           let total = join Atari (machine rom world) j k (j + k) c b refl (reached.3, reached.4) in

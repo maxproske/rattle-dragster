@@ -23,6 +23,7 @@ from Rattle.dragster.types use
     lift-State as State, lift-Next as Next, Stuck, One, Two, lift-Goal as Goal, Boot, Draw, Block
 from Rattle.dragster.types use frame-Game as Game
 from Rattle.dragster.specs.Atari use in_ram, in_rom
+from Rattle.dragster.specs.Bound use Code, returns
 from Rattle.dragster.specs.Frame use power_on, view
 
 -- ---- Values that may be unknown
@@ -359,9 +360,15 @@ Covered seen top avoid Stuck = ⊥
 Covered seen top avoid (One t) = Into seen top avoid t
 Covered seen top avoid (Two t u) = Into seen top avoid t × Into seen top avoid u
 
--- Each state of the set is at `top` and `Good`, or its step leads into the set.
+abbrev pub Edges : ℕ → Next → Type 0
+Edges pc Stuck = ⊥
+Edges pc (One t) = returns pc t.pc ≡ true
+Edges pc (Two t u) = (returns pc t.pc ≡ true) × (returns pc u.pc ≡ true)
+
+-- Each state is at `top` and `Good`, or at an allowed instruction whose step stays in the set.
 abbrev pub Shut : List ℕ → List State → ℕ → ℕ → (State → Type 0) → State → Type 0
 Shut rom seen top avoid Good s = (s.pc ≡ top → Good s) × (s.pc ≢ top → Covered seen top avoid (a_step rom s))
+  × (s.pc ≢ top → Code s.pc × Edges s.pc (a_step rom s))
 
 abbrev pub Closed : List ℕ → List State → ℕ → ℕ → (State → Type 0) → Type 0
 Closed rom seen top avoid Good = (k : ℕ) (s : State) → get_elem? seen k ≡ Some s → Shut rom seen top avoid Good s

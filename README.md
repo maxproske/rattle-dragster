@@ -26,6 +26,12 @@ How it gets there:
 
 The checkers are themselves proved, so a "yes" from them is a theorem about the bytes you fed in. No axioms and no holes.
 
+### Can the game execute code from RAM?
+
+No. After **any number of instructions** from power-on, including during startup and between pictures, the program counter is at one of 778 instruction starts in ROM. At each of the three return instructions, the next address must follow a call to that routine. This is [`Flow`](specs/Bound.antt), part of `Bound`. The same checker proves it and the time limit together.
+
+You can check the address list by starting at the reset vector, following both paths of every branch, taking direct jumps, following both the call and its continuation, and stopping at returns. Each bit of `starts_word` marks one address from `$F000` up, low bit first. The proof checks membership in that fixed list. It doesn't prove that every listed address is reachable or that a return always matches the most recent call.
+
 ## Can anything cheat it?
 
 No, and each way I could think of has its own lemma. They all feed into `game-half` in [proofs/Bound.antt](proofs/Bound.antt), so this is one theorem and not a checklist.

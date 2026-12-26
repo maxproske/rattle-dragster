@@ -8,9 +8,9 @@
 -- proved for a cartridge by the checkers of src/lift.rt and src/play.rt, and `Lowest` is the
 -- contract of `lowest` in src/lowest.rt.
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, cond, false, leb, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, true, ◌||◌, ℕ, ◌∷◌, ◌^◌, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use get_or
-from Rattle.cpu.specs.Step use Bus, pins13, run
+from Rattle.cpu.specs.Step use Bus, pins13, run, step
 from Rattle.cpu.types use Cpu
 from Rattle.dragster.types use frame-Car as Car, frame-Game as Game, frame-Input as Input
 from Rattle.dragster.specs.Atari use Atari, atari
@@ -60,15 +60,43 @@ Blank c = (c.high ≡ 0xAA) × (c.mid ≡ 0xAA)
 abbrev pub Safe : Car → Type 0
 Safe c = c.out ≡ 0 → 0x61 ≤ c.far → Blank c ⊎ (Digits c.high × Digits c.mid × Digits c.low × (55778 ≤ time c))
 
+-- One bit per byte, low bit first. Start at the NTSC reset vector, follow both arms of
+-- branches, follow calls and their continuations, stop at returns. See README.
+abbrev pub starts_word : ℕ → ℕ
+starts_word k =
+  get_or [
+    0xA9495757, 0xADEB5BF6, 0x552AAA55, 0xD5A94AA5, 0x5B6AAAAA, 0x5AAAAAD7, 0x5553ED55, 0xAAF55555,
+    0x5575555A, 0x55555555, 0x5556B555, 0x54AAAA95, 0xD5BAAAAA, 0xBD4B55AB, 0xD6AABD6A, 0x74AAAAAA,
+    0x5296AAAB, 0xAAAAAD4A, 0xAA955554, 0xAAAAAAAA, 0x5555552A, 0xB6D554AD, 0xAABF592A, 0xAAAB4ACA,
+    0x555552EA, 0xB5555B55, 0xB5555752, 0x9BD55AAA, 0x5555556A, 0xAAAA9555, 0xAA96AAA5, 0xAAAAAAAA,
+    0xAAA9B56A, 0xAAAAAAD2, 0x55555AAA, 0x5AAAAB55, 0x55AAAAAB, 0xAB96DBD5, 0xAB576AB6, 0xFEB6AAA4,
+    0x6D5AFB55, 0xACB93555, 0x6B294A6A, 0x000002AB, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0xAAA80000, 0x000B6AAA,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0xB5650000, 0x009652AA ] k 0
+
+abbrev pub Code : ℕ → Type 0
+Code pc = (0xF000 ≤ pc) × (pc ≤ 0xF7FD) × (starts_word (pc % 2048 / 32) / (2 ^ (pc % 32)) % 2 ≡ 1)
+
+-- The three RTS sites and the continuations of calls to their routines.
+abbrev pub returns : ℕ → ℕ → Bool
+returns pc dest =
+  cond (eqb pc 0xF52C) (eqb dest 0xF016 || eqb dest 0xF058 || eqb dest 0xF167 || eqb dest 0xF21C || eqb dest 0xF30C)
+    (cond (eqb pc 0xF53A) (eqb dest 0xF073)
+      (cond (eqb pc 0xF569) (eqb dest 0xF17A || eqb dest 0xF221) true))
+
+abbrev pub Flow : List ℕ → (ℕ → ℕ) → Cpu → Atari → Type 0
+Flow rom world c b = Code c.pc × (returns c.pc (step Atari (machine rom world) c b).0.pc ≡ true)
+
 -- ---- The theorem
 
 -- From power-on with any RAM, any registers and any `world`, after any number of
--- instructions: the processor has met no opcode outside its spec, and if it is at the top
--- of a picture then both cars are safe.
+-- instructions, the PC is an allowed instruction start, every opcode so far was documented,
+-- and at the top of a picture both cars are safe.
 abbrev pub Bound : List ℕ → Type 0
 Bound rom =
   (world ram0 : ℕ → ℕ) (c0 : Cpu) → c0.pc ≡ vector rom → Wired c0 → (n : ℕ) →
   ((cycles : ℕ) × ((ran rom world n c0 (record { ram = ram0; heard = 0 })).2 ≡ Some cycles))
+  × Flow rom world (ran rom world n c0 (record { ram = ram0; heard = 0 })).0 (ran rom world n c0 (record { ram = ram0; heard = 0 })).1
   × ((ran rom world n c0 (record { ram = ram0; heard = 0 })).0.pc ≡ TOP
       → Safe (car (ran rom world n c0 (record { ram = ram0; heard = 0 })).1.ram 0)
       × Safe (car (ran rom world n c0 (record { ram = ram0; heard = 0 })).1.ram 1))
@@ -106,10 +134,11 @@ TidyCar c = (c.tach ≤ 31) × (c.off ≡ 0 → (c.gear % 128 ≤ 4) × (c.shift
 abbrev pub Tidy : Game → Type 0
 Tidy g = (g.game ≤ 1) × (g.wait ≤ 0x9F) × (g.chance ≢ 0) × TidyCar g.one × TidyCar g.two
 
--- After n instructions the processor is inside its spec and not at the top of a picture.
+-- Between picture boundaries the PC must still be an allowed instruction start.
 abbrev pub Between : List ℕ → (ℕ → ℕ) → Cpu → Atari → ℕ → Type 0
 Between rom world c b n =
   (cycles : ℕ) × ((ran rom world n c b).2 ≡ Some cycles) × ((ran rom world n c b).0.pc ≢ TOP)
+  × Flow rom world (ran rom world n c b).0 (ran rom world n c b).1
 
 -- Within n instructions, and after at least one, the machine was in a state that `Then` holds of.
 abbrev pub Reached : List ℕ → (ℕ → ℕ) → Cpu → Atari → ℕ → (Cpu → Atari → Type 0) → Type 0

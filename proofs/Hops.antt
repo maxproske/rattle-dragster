@@ -11,12 +11,12 @@ from std.Path use ap, subst, sym, ◌∙◌
 from Rattle.cpu.types use Cpu
 from Rattle.dragster.types use lift-Cell as Cell, Kept, Byte, Lost, lift-State as State, Block
 from Rattle.dragster.specs.Atari use Atari
-from Rattle.dragster.specs.Bound use Between, Reached, Wired, machine, ran
+from Rattle.dragster.specs.Bound use Between, Flow, Reached, Wired, machine, ran
 from Rattle.dragster.specs.Abstract use Agrees, Closed, Fits, Good, Holds, Keeps, Near, Under, cared
 from Rattle.dragster.specs.Blocks use
     Case, Hop, Swept, bounds, cells, entry, exit, in_a, in_c, in_n, in_x, in_y, lay, lays, out_c, out_x, out_y, plain,
     rams, start, valid, want
-from Rattle.dragster.crate.proofs.Bound use Fine, join
+from Rattle.dragster.crate.proofs.Bound use Fine, carry-flow, join
 from Rattle.dragster.crate.proofs.Sound use Meets
 from Rattle.dragster.crate.proofs.Walk use near-meets, under-meets, walk
 
@@ -49,7 +49,8 @@ leads-then {rom} {world} {c} {b} {Q = Q} first next n =
       elim (next mid.0 mid.1 reached.5 (n - j)) [
         inl between ↦
           inl ( (joined.2 (between.0, between.1)).0, (joined.2 (between.0, between.1)).1
-              , λ top. between.2 (sym (ap (λ r. r.pc) joined.0) ∙ top) )
+              , λ top. between.2 (sym (ap (λ r. r.pc) joined.0) ∙ top)
+              , carry-flow {rom = rom} {world = world} joined.0 joined.1 between.3 )
       | inr again ↦
           let k = again.0 in
           let total = join Atari (machine rom world) j k (j + k) c b refl (reached.3, reached.4) in
@@ -78,7 +79,8 @@ leads-or {rom} {world} {c} {b} {Q = Q} first done next n =
           elim (next mid.0 mid.1 on (n - j)) [
             inl between ↦
               inl ( (joined.2 (between.0, between.1)).0, (joined.2 (between.0, between.1)).1
-                  , λ top. between.2 (sym (ap (λ r. r.pc) joined.0) ∙ top) )
+                  , λ top. between.2 (sym (ap (λ r. r.pc) joined.0) ∙ top)
+                  , carry-flow {rom = rom} {world = world} joined.0 joined.1 between.3 )
           | inr again ↦
               let k = again.0 in
               let total = join Atari (machine rom world) j k (j + k) c b refl (reached.3, reached.4) in
@@ -106,7 +108,7 @@ hop-leads rom world s w hop c b m n =
               inl none ↦
                 subst (λ i. (ran rom world i c b).0.pc ≢ 0xF016) (sym none) (λ top. hop.1 (sym m.0.0 ∙ top))
             | inr clear ↦ clear
-            ] )
+            ], inside.4 )
   | inr out ↦ inr (out.0, out.1, out.2, out.3, out.4, (out.5.0, out.5.1, out.5.3))
   ]
 

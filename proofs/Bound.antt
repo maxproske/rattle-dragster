@@ -8,7 +8,7 @@ from Rattle.cpu.specs.Step use Bus, run, step
 from Rattle.cpu.types use Cpu
 from Rattle.dragster.types use frame-Car as Car, frame-Game as Game, frame-Input as Input
 from Rattle.dragster.specs.Atari use Atari
-from Rattle.dragster.specs.Bound use At, Bound, GameHalf, Lift, Safe, TOP, machine, ran
+from Rattle.dragster.specs.Bound use At, Bound, Code, Flow, returns, GameHalf, Lift, Safe, TOP, machine, ran
 from Rattle.dragster.specs.Frame use car, view
 from Rattle.dragster.specs.Rules use Fastest
 from Rattle.dragster.crate.proofs.Kept use Kept, Slow, kept-frame, kept-safe, kept-start, kept-tidy
@@ -73,12 +73,18 @@ join B bus (suc j) k (suc n) c b sum fine =
           (rest.0, rest.1, λ fine_k. later-fine (run B bus n one.0 one.1) went.0 (rest.2 fine_k)))
   ]
 
+pub carry-flow : {rom : List ℕ} {world : ℕ → ℕ} {c d : Cpu} {b e : Atari}
+  → c ≡ d → b ≡ e → Flow rom world d e → Flow rom world c b
+carry-flow {rom} {world} {c} {d} {b} {e} cpu bus ok =
+  subst (λ t. Flow rom world t b) (sym cpu) (subst (Flow rom world d) (sym bus) ok)
+
 -- ---- From picture to picture
 
 -- What `Bound` asks of the machine n instructions on.
 abbrev Sound : List ℕ → (ℕ → ℕ) → ℕ → Cpu → Atari → Type 0
 Sound rom world n c b =
   Fine (ran rom world n c b).2
+  × Flow rom world (ran rom world n c b).0 (ran rom world n c b).1
   × ((ran rom world n c b).0.pc ≡ TOP
       → Safe (car (ran rom world n c b).1.ram 0) × Safe (car (ran rom world n c b).1.ram 1))
 
@@ -88,9 +94,10 @@ through : (rom : List ℕ) (world : ℕ → ℕ) (n k : ℕ) (c : Cpu) (b : Atar
 through rom world n k c b within fine sound =
   let joined = join Atari (machine rom world) k (n - k) n c b (omega only within) fine in
   ( joined.2 sound.0
+  , carry-flow {rom = rom} {world = world} joined.0 joined.1 sound.1
   , λ top.
       subst (λ m. Safe (car m.ram 0) × Safe (car m.ram 1)) (sym joined.1)
-        (sound.1 (sym (ap (λ r. r.pc) joined.0) ∙ top)) )
+        (sound.2 (sym (ap (λ r. r.pc) joined.0) ∙ top)) )
 
 from-picture : Slow → (rom : List ℕ) → Lift rom → (world : ℕ → ℕ) (fuel n : ℕ) (c : Cpu) (b : Atari) → n < fuel
   → At c b → Kept (view b.ram) → Sound rom world n c b
@@ -98,8 +105,10 @@ from-picture slow rom lift world zero n c b room at kept = absurd (omega only ro
 from-picture slow rom lift world (suc fuel) n c b room at kept =
   elim (lift.1 world c b at (kept-tidy (view b.ram) kept) n) [
     inl none ↦
-      subst (λ m. Sound rom world m c b) (sym none) ((0, refl), λ top. kept-safe (view b.ram) kept)
-  | inr (inl between) ↦ ((between.0, between.1), λ top. absurd (between.2 top))
+      subst (λ m. Sound rom world m c b) (sym none)
+        ((0, refl), (subst Code (sym at.0) (omega, omega, refl),
+          ap (λ pc. returns pc (step Atari (machine rom world) c b).0.pc) at.0), λ top. kept-safe (view b.ram) kept)
+  | inr (inl between) ↦ ((between.0, between.1), between.3, λ top. absurd (between.2 top))
   | inr (inr reached) ↦
       let k = reached.0 in
       let next = reached.5 in
@@ -114,7 +123,7 @@ pub game-half : Slow → GameHalf
 game-half slow rom lift world ram0 c0 vector wired n =
   let b0 : Atari = record { ram = ram0; heard = 0 } in
   elim (lift.0 world ram0 c0 vector wired n) [
-    inl between ↦ ((between.0, between.1), λ top. absurd (between.2 top))
+    inl between ↦ ((between.0, between.1), between.3, λ top. absurd (between.2 top))
   | inr reached ↦
       let k = reached.0 in
       let first = reached.5 in

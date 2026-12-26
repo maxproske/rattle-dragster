@@ -779,6 +779,39 @@ fn good(goal: Goal, s: &State) -> bool
     }
 }
 
+/// The instruction starts in specs/Bound.antt, 32 bytes per word.
+#[total]
+fn starts_word(k: usize) -> u32
+    ensures { result ≡ specs.starts_word k }
+{
+    let words: [u32; 64] = [
+        0xA9495757, 0xADEB5BF6, 0x552AAA55, 0xD5A94AA5, 0x5B6AAAAA, 0x5AAAAAD7, 0x5553ED55, 0xAAF55555,
+        0x5575555A, 0x55555555, 0x5556B555, 0x54AAAA95, 0xD5BAAAAA, 0xBD4B55AB, 0xD6AABD6A, 0x74AAAAAA,
+        0x5296AAAB, 0xAAAAAD4A, 0xAA955554, 0xAAAAAAAA, 0x5555552A, 0xB6D554AD, 0xAABF592A, 0xAAAB4ACA,
+        0x555552EA, 0xB5555B55, 0xB5555752, 0x9BD55AAA, 0x5555556A, 0xAAAA9555, 0xAA96AAA5, 0xAAAAAAAA,
+        0xAAA9B56A, 0xAAAAAAD2, 0x55555AAA, 0x5AAAAB55, 0x55AAAAAB, 0xAB96DBD5, 0xAB576AB6, 0xFEB6AAA4,
+        0x6D5AFB55, 0xACB93555, 0x6B294A6A, 0x000002AB, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+        0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0xAAA80000, 0x000B6AAA,
+        0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0xB5650000, 0x009652AA,
+    ];
+    if k < 64 { words[k] } else { 0 }
+}
+
+#[total]
+fn returns(pc: u16, dest: u16) -> bool
+    ensures { result ≡ specs.returns pc dest }
+{
+    if pc == 0xF52C {
+        dest == 0xF016 || dest == 0xF058 || dest == 0xF167 || dest == 0xF21C || dest == 0xF30C
+    } else if pc == 0xF53A {
+        dest == 0xF073
+    } else if pc == 0xF569 {
+        dest == 0xF17A || dest == 0xF221
+    } else {
+        true
+    }
+}
+
 /// Whether the state `s` is at `top` and good, or its step leads into the set.
 #[total]
 fn shut(rom: &[u8], seen: &[State], s: &State, first: usize, second: usize, top: u16, avoid: u16, goal: Goal) -> bool
@@ -787,10 +820,18 @@ fn shut(rom: &[u8], seen: &[State], s: &State, first: usize, second: usize, top:
     if s.pc == top {
         return good(goal, s);
     }
+    if s.pc < 0xF000 || s.pc > 0xF7FD {
+        return false;
+    }
+    let word = starts_word((s.pc % 2048 / 32) as usize);
+    if (word >> (s.pc % 32)) % 2 != 1 {
+        return false;
+    }
     match a_step(rom, *s) {
         Next::Stuck => false,
-        Next::One(t) => into(seen, &t, first, top, avoid),
-        Next::Two(t, u) => into(seen, &t, first, top, avoid) && into(seen, &u, second, top, avoid),
+        Next::One(t) => returns(s.pc, t.pc) && into(seen, &t, first, top, avoid),
+        Next::Two(t, u) => returns(s.pc, t.pc) && returns(s.pc, u.pc)
+            && into(seen, &t, first, top, avoid) && into(seen, &u, second, top, avoid),
     }
 }
 
